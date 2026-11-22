@@ -130,7 +130,7 @@ class CarInterface(CarInterfaceBase):
 
     # Radar interface LIVE (2026-10-19, alpha-longitudinal verification round;
     # ported 2026-10-20): primary synthesized lead = continuous 0x109 b7 *
-    # BydRadarDistScale (pinned 0.25 m/count) with the presence==7 gate and
+    # 0.25 m/count (pinned, param removed 2026-11-22) with the presence==7 gate and
     # median-filtered vRel; 0x351-354 slot path stays as the auto-lighting
     # future source (private-CAN tap), 0x32D HUD bars as the last-resort
     # fallback (published measured=False on this fork, see radar_interface

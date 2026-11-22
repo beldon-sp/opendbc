@@ -15,9 +15,12 @@ docs/byd-radar-slot67-2026-10-18.md):
      dRel = b7*u; vRel = median-filtered dRel diff over a 0.4 s window
      (radar_dvrel_quality: steady noise ~0 m/s, group delay 0.24 s, closing
      tracking r=0.56-0.90 on 13 stop-to-lead events). This is the PRIMARY
-     synthesized source for radarState; the scale is runtime-tunable via the
-     BydRadarDistScale raw param (radarcan.py injection, RadarInterface
-     .radar_dist_scale). b7>=246 is the loss-edge band (④a), treated invalid;
+     synthesized source for radarState; the scale is PINNED at
+     RADAR_DIST_SCALE_DEFAULT (2026-11-22 road test closed the feet-vs-meters
+     item: 53k radar-vs-vision lead pairs fit ratio = d/(d+1.9) - constant
+     reference offset, zero proportional error; 0.3048 would be +22%
+     proportional - so the BydRadarDistScale param and its UI entry were
+     removed). b7>=246 is the loss-edge band (④a), treated invalid;
      any invalid frame resets the diff history so vRel never spans a gap.
 
   3. 0x32D ACC_HUD_ADAS on bus 2 - the stock radar's fused single-lead
@@ -35,7 +38,7 @@ docs/byd-radar-slot67-2026-10-18.md):
      b7 lead (namespaced track ids 201+) for multi-target context, cut-in
      capture and leadOne/leadTwo candidates. BydRadarSlotTable raw param
      gates the layer (0=off, 1=display default measured=False, 2=control) -
-     radarcan.py injects it like BydRadarDistScale; level 0 reproduces the
+     radarcan.py injects it; level 0 reproduces the
      pre-slot-table behavior byte-for-byte (rollback spec: 零残留).
 
 Vendor branch sets, extracted from the decompiled _create_radar_can_parser
@@ -81,7 +84,7 @@ TRACK_ID_BASE = 101
 # them and neither namespace can alias the other
 HUD_TRACK_ID = 1
 
-# BydRadarSlotTable raw param (radarcan.py injection, like BydRadarDistScale):
+# BydRadarSlotTable raw param (radarcan.py injection):
 #   0 = off (b7-only, byte-identical to the pre-slot-table behavior)
 #   1 = display level (default): slot points enter RadarData.points with
 #       measured=False -> liveTracks for display/telemetry; the radard
@@ -118,8 +121,9 @@ class RadarInterface(RadarInterfaceBase):
     self.rcp_hud = None if CP.radarUnavailable else _create_hud_can_parser(CP)
     self.rcp_dist = None if CP.radarUnavailable else _create_dist_can_parser(CP)
     self.updated_messages: set[int] = set()
-    # meters-per-count scale, injected by radarcan.py from the BydRadarDistScale
-    # raw param (default pinned 0.25); counts paths never read this
+    # meters-per-count scale, PINNED at RADAR_DIST_SCALE_DEFAULT (2026-11-22
+    # road test, see the header note; the BydRadarDistScale raw param was
+    # removed - nothing reads it anymore)
     self.radar_dist_scale = RADAR_DIST_SCALE_DEFAULT
     self._lead_hist: deque[int] = deque(maxlen=VREL_DIFF_FRAMES + 1)  # b7 counts
     self._lead_visible = False

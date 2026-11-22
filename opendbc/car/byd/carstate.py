@@ -358,9 +358,8 @@ class CarState(CarStateBase):
     updated = self.gap_cp.update(can_packets)
     fresh = 265 in updated
     # b7 via the factor-1 MSG_109_B7 placeholder: the monitor is u-free and the
-    # dbc LongDist_109 scale is runtime-configurable (BydRadarDistScale), so the
-    # counts path must never depend on the scale factor (u pinned 0.25 m/count
-    # 2026-10-19; docs/byd-radar-010x.md ②/⑧)
+    # counts path must never depend on the scale factor (u pinned 0.25 m/count,
+    # road-test closed 2026-11-22; docs/byd-radar-010x.md ②/⑧)
     b7 = int(self.gap_cp.vl[265]["MSG_109_B7"])
     presence = int(self.gap_cp.vl[266]["Presence_10A"])
     hud = self.adas_msg
