@@ -54,6 +54,20 @@ NEW_HOLD = 10.0      # radar capture leads the HUD gear by >=10 s (④e) - keep 
                      # "new target" flag this long after the visible rising edge
 STALE_TIME = 0.5     # 0x109 silent this long -> not fresh, treat as invisible
 
+# --- steady-escape release (2026-11-27 road-test closure, route
+# 00000007--5241c0fc64 segs 18/19) -------------------------------------------
+# The boundary release below only fires once the gap OPENS past the gear
+# boundary, but the HUD gear can lag a tight-yet-steady follow for tens of
+# seconds: two 30.1 s / 32.9 s latches at vRel ~ 0 with HUD gear 4 while
+# r ~ 3.5 (below even the gear-3 boundary). The alert is a transition, not a
+# state: sustained non-descending r releases the latch even below the boundary.
+# Replay: latch 30.1 -> 10.8 s / 32.9 -> 14.1 s while the genuine 6.2 s
+# approach (vRel -1.2..-1.7, r descending ~0.4-0.6 r/s) stays fully latched.
+STEADY_NET_WIN_S = 3.0     # net-descent window
+STEADY_NET_DESCENT = 0.25  # net descent over the window below which the gap
+                           # counts as steady (not actively closing)
+STEADY_TIME = 2.0          # sustained steady time that releases a latch
+
 # --- lane discrimination (byd-radar-multitarget-port stage 3, design D5) -----
 # Relative lateral only (v1): the slot table's yRel decides own vs adjacent
 # band; no absolute installation-angle calibration exists. Values are
@@ -87,6 +101,7 @@ class RadarGapMonitor:
     self.degraded = 0               # closing episodes with no lane data (spec 计数)
     self._below_t = 0.0
     self._above_t = 0.0
+    self._steady_t = 0.0
     self._invisible_t = 0.0
     self._stale_t = 0.0
     self._edge_t = None       # last visible rising edge
@@ -99,6 +114,18 @@ class RadarGapMonitor:
     if cls == 3:
       return BAND_BOUNDARY_DOWN[3]
     return BAND_BOUNDARY_DOWN[2]
+
+  def _r_ago(self, tq: float):
+    """r sample nearest in time to tq (within +/-0.05 s), else None. The hist
+    window now spans the steady-escape window, so time-addressed lookups keep
+    the SET slope check pinned at SLOPE_WINDOW ago (not the oldest sample)."""
+    best = None
+    for t_s, r_s in self._hist:
+      if best is None or abs(t_s - tq) < abs(best[0] - tq):
+        best = (t_s, r_s)
+    if best is not None and abs(best[0] - tq) <= 0.05:
+      return best[1]
+    return None
 
   def _classify_lane(self, y_rel, lane_width: float) -> int:
     """Own/adjacent classification with a hysteresis exit margin. Invalid yRel
@@ -146,7 +173,7 @@ class RadarGapMonitor:
     if visible and v_ego > V_EGO_MIN:
       r = b7 / v_ego
       self._hist.append((self.t, r))
-      while self._hist and self.t - self._hist[0][0] > SLOPE_WINDOW + dt:
+      while self._hist and self.t - self._hist[0][0] > max(SLOPE_WINDOW, STEADY_NET_WIN_S) + dt:
         self._hist.popleft()
 
     b = self._boundary(hud_cls)
@@ -159,13 +186,26 @@ class RadarGapMonitor:
     self._above_t = self._above_t + dt if above else 0.0
 
     if not self.closing:
-      old = self._hist[0][1] if self._hist else None
+      old = self._r_ago(self.t - SLOPE_WINDOW)
       descending = r is not None and old is not None and r < old - SLOPE_DROP
       if below and descending and self._below_t >= SET_TIME:
         self.closing = True
+        self._steady_t = 0.0
     else:
       if self._above_t >= REL_TIME or not visible:
         self.closing = False
+        self._steady_t = 0.0
+      else:
+        # steady-escape: gap no longer actively closing -> release even below
+        # the boundary (see constant block above for the road-test evidence)
+        r_net = self._r_ago(self.t - STEADY_NET_WIN_S)
+        if r is not None and r_net is not None and (r - r_net) > -STEADY_NET_DESCENT:
+          self._steady_t += dt
+          if self._steady_t >= STEADY_TIME:
+            self.closing = False
+            self._steady_t = 0.0
+        else:
+          self._steady_t = 0.0
 
     # 降级 telemetry (spec): a closing episode that fired without lane data -
     # the consumer treats it with the pre-lane conservative semantics
