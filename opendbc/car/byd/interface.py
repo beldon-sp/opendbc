@@ -125,7 +125,7 @@ class CarInterface(CarInterfaceBase):
       #   the C档 error-enhancer subsystem - not by the loop integrator.
       # v1: 0.1 deg deadzone feeds a low-speed limit cycle (rides the line /
       # off-center); tightened to 0.05.
-      CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning, steering_angle_deadzone_deg=0.05)
+      CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning, steering_angle_deadzone_deg=0.10)
       # vendor parity: the vendor lateral PID has NO integrator (ki=0). This fork's
       # torque PID carries its KI in the controller (not CP.lateralTuning.torque), so
       # the brand gate that zeroes it lives in latcontrol_torque (main process).
