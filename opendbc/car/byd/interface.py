@@ -114,15 +114,18 @@ class CarInterface(CarInterfaceBase):
     else:
       ret.safetyConfigs = [get_safety_config(structs.CarParams.SafetyModel.byd)]
       ret.steerControlType = structs.CarParams.SteerControlType.torque
-      # vendor live carParams (route 00000037): steerActuatorDelay=0.3
-      ret.steerActuatorDelay = 0.3
+      # v1 (2026-12-05): vendor parity was 0.3, but on this build 0.3 phase lag
+      # in torque mode drives a limit-cycle 画龙; halved for road test.
+      ret.steerActuatorDelay = 0.15
       # A档 (vendor configure_torque_tune, interface.py.disasm L1953 + L2347):
       # - 0.1 deg steering-angle deadzone (Song Plus group default; latcontrol_torque converts
       #   it to a lateral-accel deadzone via the vehicle model every frame)
       # - ki=0: the vendor lateral PID has NO integrator (kp=kf=1 are already the base defaults).
       #   Their steady-state trimming is done by the model shaping (B档) and, on top of that,
       #   the C档 error-enhancer subsystem - not by the loop integrator.
-      CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning, steering_angle_deadzone_deg=0.1)
+      # v1: 0.1 deg deadzone feeds a low-speed limit cycle (rides the line /
+      # off-center); tightened to 0.05.
+      CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning, steering_angle_deadzone_deg=0.05)
       # vendor parity: the vendor lateral PID has NO integrator (ki=0). This fork's
       # torque PID carries its KI in the controller (not CP.lateralTuning.torque), so
       # the brand gate that zeroes it lives in latcontrol_torque (main process).
@@ -188,7 +191,8 @@ class CarInterface(CarInterfaceBase):
       # its LongControl - which also has no `starting` state; the standstill ->
       # go transition rides the PID state and cruiseControl.resume instead), so
       # only the actuator delay carries over.
-      ret.longitudinalActuatorDelay = 0.4
+      # v1: 0.4 s lag made OP-long sluggish (需踩油门才上去); trimmed to 0.25.
+      ret.longitudinalActuatorDelay = 0.25
 
     return ret
 
@@ -227,7 +231,11 @@ class CarInterface(CarInterfaceBase):
       curve_offset = float(np.interp(abs(adjusted), [0.0, 0.2], [0.2, 1.0])) * self._lat_torque_i
     lat_conv_factor = 1.0 - (torque_params.latAccelFactor - 2.5)
     if not steer_mode:
-      lat_conv_factor += 0.3
+      # v1: the +0.3 boost keys off the 0x318 ACC/EPS CruiseActivated bit, NOT
+      # LKAS-active, so it flickers during normal lane-keeping and modulates the
+      # whole loop gain 1.0<->1.3 -> parametric excitation (方向盘抖动). Disabled
+      # for road test; restore only if crown pull returns.
+      lat_conv_factor += 0.0
     lat_conv_factor *= (1.0 - curve_offset) if adjusted > 0 else (1.0 + curve_offset)
     return adjusted * lat_conv_factor
 
