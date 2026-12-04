@@ -207,8 +207,12 @@ class CarInterface(CarInterfaceBase):
   # once at startup, so the selector below is the only hook needed. ---
 
   def torque_from_lateral_accel(self):
-    if self.CP.carFingerprint in CarControllerParams.NON_LINEAR_TORQUE_PARAMS:
-      return self.torque_from_lateral_accel_siglin
+    # v2 (2026-12-05): disable the custom siglin nonlinear torque model to test
+    # the standard linear torque mapping. v1 (delay 0.15 / deadzone 0.05 /
+    # +0.3 boost removed) did NOT fix the wheel shake + off-centering, and the
+    # siglin left/right asymmetry (f5*f6 vs f5, f3 vs f7) is the remaining
+    # lateral variable that biases the car and pumps the loop. Bypassing it here
+    # (instead of deleting) keeps the path trivially reversible.
     return super().torque_from_lateral_accel()
 
   def get_adjusted_lateral_accel(self, lateral_accel_value: float,
