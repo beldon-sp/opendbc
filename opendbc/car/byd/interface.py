@@ -191,8 +191,8 @@ class CarInterface(CarInterfaceBase):
       # its LongControl - which also has no `starting` state; the standstill ->
       # go transition rides the PID state and cruiseControl.resume instead), so
       # only the actuator delay carries over.
-      # v1: 0.4 s lag made OP-long sluggish (需踩油门才上去); trimmed to 0.25.
-      ret.longitudinalActuatorDelay = 0.25
+      # v4b: 0.25 made accel/jerk too punchy (出弯猛冲); back off to 0.40.
+      ret.longitudinalActuatorDelay = 0.40
 
     return ret
 
