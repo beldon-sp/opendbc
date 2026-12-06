@@ -15,6 +15,11 @@ class BydSafetyFlags(IntFlag):
   # 0x32D/E/F forward block on this flag, so toggling the param needs no
   # reflash - just an OP restart (boardd re-applies the safety param).
   LONGITUDINAL = 2
+  # dashcam forward-only bridge (BYD_PARAM_RELAY_ONLY in the flashed
+  # fw_base tree): full bus0<->bus2 relay with all host TX rejected, so a
+  # passive device leaves the car electrically at stock. card.py applies it
+  # instead of noOutput only when BydFwVersion advertises "-relay" support.
+  RELAY_ONLY = 4
 
 
 # flip to True to use the experimental angle path instead of the default torque path

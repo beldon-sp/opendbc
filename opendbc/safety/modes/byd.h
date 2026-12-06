@@ -23,6 +23,15 @@
 //    feeding cruiseState); this flag adds the 0x32D/E/F TX whitelist entries,
 //    the 0x32E accel checks and the bus2->bus0 forward block for 0x32D/E/F.
 //
+//  param 4 (RELAY_ONLY, dashcam forward-only bridge): the panda becomes a
+//    transparent bus0<->bus2 Y-wire. Every host TX is rejected and the
+//    0x316/0x1E2 forward blocks are lifted (they only exist because OP
+//    re-broadcasts those addresses - in this mode it never transmits at
+//    all), so the stock camera/radar reach the car exactly as they would
+//    without the device. card.py selects this instead of noOutput for byd
+//    when the flashed firmware advertises support ("BydFwVersion" param).
+//    Mirror of board/safety/safety_byd.h in the flashed fw_base tree.
+//
 // TODO(Song Plus DM-i): verify LKAS_Output scaling and driver torque
 // thresholds from real vehicle CAN logs. 0x122 is confirmed to read all
 // zeros on this car; the real speed comes from 0x1F0 ESP_SPEED. 0x122 is
@@ -31,6 +40,7 @@
 
 #define BYD_PARAM_ANGLE_STEERING 1
 #define BYD_PARAM_LONGITUDINAL 2
+#define BYD_PARAM_RELAY_ONLY 4
 
 static bool byd_brake_pedal_pressed = false;
 
@@ -156,6 +166,13 @@ static bool byd_button_checks(const CANPacket_t *msg) {
 static bool byd_tx_hook(const CANPacket_t *msg) {
   bool tx = true;
   bool violation = false;
+
+  // RELAY_ONLY: every host frame is rejected. The caller counts the reject
+  // into safetyTxBlocked - the tripwire for stray senders in a passive BYD
+  // state (mirrors the flashed fw_base tree).
+  if (GET_FLAG(current_safety_param, BYD_PARAM_RELAY_ONLY)) {
+    return false;
+  }
 
   if (GET_FLAG(current_safety_param, BYD_PARAM_ANGLE_STEERING)) {
     const AngleSteeringLimits BYD_STEERING_LIMITS = {
@@ -286,6 +303,15 @@ static bool byd_fwd_hook(int bus_num, int addr) {
   // OP's own bus-0 TX from looping back onto bus 2, where it would collide
   // with the stock sender of the same address.
   (void)bus_num;
+
+  // RELAY_ONLY: transparent Y-wire, nothing is blocked. The 0x316/0x1E2
+  // blocks below only exist because OP re-broadcasts those addresses; with
+  // host TX rejected there is a single sender per frame and blocking it
+  // would starve the stock LKAS path instead.
+  if (GET_FLAG(current_safety_param, BYD_PARAM_RELAY_ONLY)) {
+    return false;
+  }
+
   bool block_msg = (addr == 0x1E2U) || (addr == 0x316U);
 
   // OP longitudinal: block the ACC domain's own frames from relaying onto
@@ -347,8 +373,28 @@ static safety_config byd_init(uint16_t param) {
     {.msg = {{0x32D, 2, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_HUD_ADAS (camera side, bus 2)
   };
 
+  // RELAY_ONLY: host TX rejected in byd_tx_hook; the whitelist cannot be
+  // zero-length, so this never-matched sentinel entry is belt-and-suspenders.
+  static const CanMsg BYD_TX_MSGS_RELAY[] = {
+    {0x000U, 0, 0, .check_relay = false},
+  };
+
+  // Q1 (design): bus-0 set without the bus-2 0x32D entry - passive must not
+  // raise safetyRxChecksInvalid over a missing camera-side frame.
+  static RxCheck byd_rx_checks_relay[] = {
+    {.msg = {{0x11F, 0, 5, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // EPS
+    {.msg = {{0x122, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // WHEEL_SPEED
+    {.msg = {{0x1F0, 0, 8, 20U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ESP_SPEED (real vehicle speed)
+    {.msg = {{0x242, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // DRIVE_STATE
+    {.msg = {{0x342, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // PEDAL
+    {.msg = {{0x318, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_EPS_STATE
+  };
+
   safety_config ret;
-  if (GET_FLAG(param, BYD_PARAM_ANGLE_STEERING)) {
+  if (GET_FLAG(param, BYD_PARAM_RELAY_ONLY)) {
+    SET_TX_MSGS(BYD_TX_MSGS_RELAY, ret);
+    SET_RX_CHECKS(byd_rx_checks_relay, ret);
+  } else if (GET_FLAG(param, BYD_PARAM_ANGLE_STEERING)) {
     SET_TX_MSGS(BYD_TX_MSGS_ANGLE, ret);
     SET_RX_CHECKS(byd_rx_checks_angle, ret);
   } else if (GET_FLAG(param, BYD_PARAM_LONGITUDINAL)) {

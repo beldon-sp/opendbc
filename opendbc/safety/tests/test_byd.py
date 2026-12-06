@@ -426,5 +426,84 @@ class TestBydSafetyLong(BydTorqueTestBase, common.CarSafetyTest, common.DriverTo
     self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_TORQUE, 0)))
 
 
+@_skip_mads_tests
+class TestBydSafetyRelay(common.CarSafetyTest):
+  """BYD_PARAM_RELAY_ONLY (BydSafetyFlags.RELAY_ONLY): the dashcam
+  forward-only bridge. The panda must be a transparent bus0<->bus2 Y-wire
+  (the stock camera/radar only reach the car through the relay) and must
+  reject every host frame. This is what card.py selects instead of noOutput
+  for passive BYD: noOutput stops the forwarding and faults the stock ADAS."""
+
+  DBC = "byd_general_pt"
+  SAFETY_MODEL = CarParams.SafetyModel.byd
+  SAFETY_PARAM = 4  # BydSafetyFlags.RELAY_ONLY
+
+  TX_MSGS = []                      # no host TX allowed, period
+  FWD_BLACKLISTED_ADDRS = {}        # the 0x316/0x1E2 blocks are lifted
+  RELAY_MALFUNCTION_ADDRS = {}
+  GAS_PRESSED_THRESHOLD = 1
+
+  def _speed_msg(self, speed):
+    values = {"WHEELSPEED_BL": speed * 3.6, "WHEELSPEED_BR": speed * 3.6}
+    return self.packer.make_can_msg_safety("WHEEL_SPEED", 0, values)
+
+  def _user_brake_msg(self, brake):
+    values = {"BrakePressed": brake}
+    return self.packer.make_can_msg_safety("DRIVE_STATE", 0, values)
+
+  def _user_gas_msg(self, gas):
+    values = {"AcceleratorPedal": gas}
+    return self.packer.make_can_msg_safety("PEDAL", 0, values)
+
+  def _pcm_status_msg(self, enable):
+    values = {"AccState": 3 if enable else 0, "AccOn1": 1 if enable else 0}
+    return self.packer.make_can_msg_safety("ACC_HUD_ADAS", 2, values)
+
+  # BYD sets ret.disable_pedal_disengage=true (the ACC session owns disengage,
+  # not the panda) - the generic brake-disengage tests do not apply, same
+  # rationale as the overrides in BydButtonTestBase.
+  @unittest.skip("BYD: brake does not disengage (disable_pedal_disengage)")
+  def test_allow_user_brake_at_zero_speed(self):
+    pass
+
+  @unittest.skip("BYD: brake does not disengage (disable_pedal_disengage)")
+  def test_not_allow_user_brake_when_moving(self):
+    pass
+
+  # relay: bus2 0x32D is deliberately absent from rx_checks, and this
+  # framework's safety_rx_hook only runs the mode hook for whitelisted
+  # frames, so the BYD cruise/controls state machine is inert in relay mode.
+  # The binding guarantees are the two relay tests below (and controls_allowed
+  # is moot anyway: every host TX is rejected regardless of it).
+  # NOTE(fw_base parity): the 0.9.x tree calls hooks->rx for non-whitelisted
+  # addrs too, so its byd rx state machine still runs in RELAY_ONLY - harmless,
+  # its only consumer (TX gating) is short-circuited by the reject-all tx hook.
+  @unittest.skip("relay: rx hook gated by rx_checks; controls state machine inert")
+  def test_enable_control_allowed_from_cruise(self):
+    pass
+
+  @unittest.skip("relay: rx hook gated by rx_checks; controls state machine inert")
+  def test_disable_control_allowed_from_cruise(self):
+    pass
+
+  @unittest.skip("relay: rx hook gated by rx_checks; controls state machine inert")
+  def test_cruise_engaged_prev(self):
+    pass
+
+  def test_relay_forwards_all_stock_frames(self):
+    # the exact addresses OP mode blocks must flow: camera LKAS, angle,
+    # and the whole radar ACC trio
+    for addr in (0x316, 0x1E2, 0x32D, 0x32E, 0x32F):
+      self.assertEqual(0, self.safety.safety_fwd_hook(2, addr), f"bus2 fwd {addr=:#x}")
+      self.assertEqual(2, self.safety.safety_fwd_hook(0, addr), f"bus0 fwd {addr=:#x}")
+
+  def test_relay_blocks_every_host_tx(self):
+    # every whitelisted OP address, engaged or not: rejected unconditionally
+    for controls_allowed in (True, False):
+      self.safety.set_controls_allowed(controls_allowed)
+      for addr in (0x316, 0x3B0, 0x32D, 0x32E, 0x32F):
+        self.assertFalse(self._tx(common.make_msg(0, addr, 8)), f"allowed TX {addr=:#x}")
+
+
 if __name__ == "__main__":
   unittest.main()
