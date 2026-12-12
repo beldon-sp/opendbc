@@ -18,6 +18,8 @@ LongCtrlState = structs.CarControl.Actuators.LongControlState
 # the command's high-frequency energy.
 ACCEL_SLEW_UP = 1.5
 ACCEL_SLEW_DOWN = 1.5
+# standstill/resume demand cap (see _update_longitudinal)
+STARTING_ACCEL_MAX = 0.9
 
 class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP, CP_SP):
@@ -348,10 +350,13 @@ class CarController(CarControllerBase):
       # demand and 0.00 at ~2 Hz - the sustained 忽加忽刹 sawtooth. ±0.15
       # deadband spreads the cycle out; the clamp below is ramped by the slew.
       MB_ON, MB_OFF = 0.15, 0.15
+      # compare on the CALIBRATED scale: cruiseState.speed is now truth-scaled
+      # (carstate 2026-12-12), so vEgoCluster (cluster scale, +8.6%) would
+      # latch ~10 km/h too early and coast the whole cruise
       if self.min_brake_latched:
-        if CS.out.vEgoCluster <= CS.out.cruiseState.speed - MB_OFF or CS.out.vEgoCluster <= 2.5:
+        if CS.out.vEgo <= CS.out.cruiseState.speed - MB_OFF or CS.out.vEgo <= 2.5:
           self.min_brake_latched = False
-      elif CS.out.vEgoCluster >= CS.out.cruiseState.speed + MB_ON and CS.out.vEgoCluster > 2.5:
+      elif CS.out.vEgo >= CS.out.cruiseState.speed + MB_ON and CS.out.vEgo > 2.5:
         self.min_brake_latched = True
       minimal_brake = self.min_brake_latched
 
@@ -371,6 +376,13 @@ class CarController(CarControllerBase):
         # BrakeBehaviour=1 behavior bit from the same latched flag.
         if minimal_brake:
           demand = min(demand, 0.0)
+        # standstill/resume catch-up cap: the plan fires aTarget spikes up to
+        # +1.6 m/s² on low-speed no-lead resume (2026-12-12 logs, 10-36 km/h),
+        # which the driver reads as 一瞬间加速快. Vendor ACC accelerates off a
+        # stop at ~0.8-1.0 m/s² - cap the wire demand during the whole
+        # starting/resume phase, inert for highway pid-mode following.
+        if resume:
+          demand = min(demand, STARTING_ACCEL_MAX)
         # vendor pre-brake catch-up, applied to the DEMAND so the slew limit
         # below ramps it instead of stepping it (bydcan once did this after
         # shaping - the 2026-10-05 roadtest showed why: carrot's plan jerk

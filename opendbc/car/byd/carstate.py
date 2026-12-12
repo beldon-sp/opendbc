@@ -235,9 +235,17 @@ class CarState(CarStateBase):
     ret.cruiseState.available = acc_main
     set_speed = cp_adas.vl["ACC_HUD_ADAS"]["SetSpeed"]
     # follow the stock ACC set speed directly (community port does the same);
-    # no artificial 30 km/h floor
+    # no artificial 30 km/h floor.
+    # UNITS (2026-12-12 drive logs): SetSpeed is the CLUSTER scale (the number
+    # on the stalk HUD). cruiseState.speed must be the openpilot contract -
+    # same scale as vEgo (calibrated truth) - or the longitudinal planner
+    # chases a target ~8.6% above truth while carcontroller's minimal-brake
+    # clamp releases at cluster scale, and the two fight: OP's AccelCmd sits
+    # at 0.00 for tens of seconds (the "SET 后不控车" complaint) and chatters
+    # to sudden catch-up accel right at the boundary (the 忽加忽刹 sawtooth,
+    # aEgo ±1 m/s² period ~3 s). speedCluster keeps the display number.
     ret.cruiseState.speedCluster = set_speed * CV.KPH_TO_MS if acc_main else 0.
-    ret.cruiseState.speed = ret.cruiseState.speedCluster
+    ret.cruiseState.speed = ret.cruiseState.speedCluster / CarControllerParams.CLUSTER_OVERREAD
 
     acc_control_active = bool(cp_adas.vl["ACC_CMD"]["AccControlActive"])
     standstill_state = bool(cp_adas.vl["ACC_CMD"]["StandstillState"])
