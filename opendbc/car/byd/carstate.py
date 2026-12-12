@@ -252,6 +252,7 @@ class CarState(CarStateBase):
     ret.cruiseState.standstill = standstill_state
     ret.cruiseState.nonAdaptive = False
 
+    self.res_btn_prev = self.res_btn_pressed
     self.res_btn_pressed = cp.vl["PCM_BUTTONS"]["BTN_AccUpDown_Cmd"] != 0
     self.counter_pcm_buttons = cp.vl["PCM_BUTTONS"]["Counter"]
 
@@ -260,7 +261,18 @@ class CarState(CarStateBase):
     # main-on cycle - main off clears ever_engaged, so an ACC off/on round
     # trip must show a fresh genuine session before OP arms again. Our old
     # process-monotonic flag let a stale session arm a later pure-set cycle.
+    #
+    # 2026-12-13 drive (route 0000000e seg0): the stalk SET press is itself the
+    # activation intent - the MPC answered repeated SETs with ACC_ERROR for
+    # 11 s straight (Notify=ACC_ERROR, six presses, 33->23 km/h) before the
+    # session stuck at 23 km/h. Gating the arm on a live session left OP
+    # lateral dead the whole time ("SET 后没立即横向控车"). A SET/RES edge on
+    # an armed main now latches the arm directly. Safe: the longitudinal output
+    # stays gated on the live session downstream (carcontroller session gate +
+    # panda acc checks); only lateral goes live on the press.
     if acc_main:
+      if self.res_btn_pressed and not self.res_btn_prev:
+        self.ever_engaged = True
       self.ever_engaged = self.ever_engaged or stock_acc_on
     else:
       self.ever_engaged = False
