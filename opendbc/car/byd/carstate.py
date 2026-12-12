@@ -75,6 +75,12 @@ class CarState(CarStateBase):
     # SetSpeed=30, AccOn1=1, still in Park - route 0000000f) reports main
     # without a session and must never arm OP by itself.
     self.ever_engaged = False
+    # cancel (BTN_AccCancel) is the user's exit: rising edge clears the arm
+    # AND suppresses the standby/session auto-re-arm until a fresh SET edge
+    # or an ACC main off->on cycle (user matrix 2026-12-13: 关闭 set = 退出控车).
+    self.cancel_btn_prev = False
+    self.cancel_btn_pressed = False
+    self.cancel_suppressed = False
     # stock camera's ACC_MPC_STATE (bus 2); echoed back on bus 0 by the
     # controller so the spoofed LKAS request keeps the camera's SETME_* fields
     self.cam_lkas = {}
@@ -254,6 +260,8 @@ class CarState(CarStateBase):
 
     self.res_btn_prev = self.res_btn_pressed
     self.res_btn_pressed = cp.vl["PCM_BUTTONS"]["BTN_AccUpDown_Cmd"] != 0
+    self.cancel_btn_prev = self.cancel_btn_pressed
+    self.cancel_btn_pressed = bool(cp.vl["PCM_BUTTONS"]["BTN_AccCancel"])
     self.counter_pcm_buttons = cp.vl["PCM_BUTTONS"]["Counter"]
 
     stock_acc_on = acc_control_active or acc_state in (2, 3, 5)
@@ -270,12 +278,28 @@ class CarState(CarStateBase):
     # an armed main now latches the arm directly. Safe: the longitudinal output
     # stays gated on the live session downstream (carcontroller session gate +
     # panda acc checks); only lateral goes live on the press.
+    #
+    # 2026-12-13 route 00000010 matrix (user spec): SET arms lateral alone;
+    # a live session adds longitudinal; session drops (brake / CANCEL of the
+    # session / the radar's bounces) keep lateral; the stalk CANCEL press is
+    # the exit for both axes. The cancel edge therefore clears the arm AND
+    # suppresses the stock-session auto-re-arm: the radar needs a beat to drop
+    # its session after CANCEL, and without the suppression the very next
+    # frame's `or stock_acc_on` would eat the exit and re-engage OP. The
+    # suppression lifts on a fresh SET/RES edge or a main off->on cycle
+    # ("开 acc 就能控横向" - the observation the user wants to keep).
+    if self.cancel_btn_pressed and not self.cancel_btn_prev:
+      self.ever_engaged = False
+      self.cancel_suppressed = True
     if acc_main:
       if self.res_btn_pressed and not self.res_btn_prev:
         self.ever_engaged = True
-      self.ever_engaged = self.ever_engaged or stock_acc_on
+        self.cancel_suppressed = False
+      if not self.cancel_suppressed:
+        self.ever_engaged = self.ever_engaged or stock_acc_on
     else:
       self.ever_engaged = False
+      self.cancel_suppressed = False
 
     # cruiseState.enabled = the arm latch: main-on (debounced) + ever engaged.
     # Brake and session drops deliberately do NOT clear it - that is the whole
@@ -286,7 +310,8 @@ class CarState(CarStateBase):
     # gated on the live session downstream (carcontroller session gate +
     # panda acc checks). AccControlActive is the reliable session signal: 0
     # at ignition-leftover/standby, 1 whenever the MPC actually commands ACC,
-    # including the SNG standstill hold (StandstillState=1).
+    # including the SNG standstill hold (StandstillState=1). The stalk CANCEL
+    # press is the one user exit (2026-12-13 matrix: 关闭 set = 退出控车).
     self.is_cruise_latch = acc_main and self.ever_engaged
 
     # boot-mid-cruise engage hold: reporting the raw latch immediately after
