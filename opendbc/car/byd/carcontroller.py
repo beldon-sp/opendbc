@@ -20,6 +20,12 @@ ACCEL_SLEW_UP = 1.5
 ACCEL_SLEW_DOWN = 1.5
 # standstill/resume demand cap (see _update_longitudinal)
 STARTING_ACCEL_MAX = 0.9
+# post-gate soft resume (see _update_longitudinal): 1.5 s comfort floor on
+# the decel right after the session gate re-opens, aborted by deeper plan
+# demands so emergency authority stays with the slew
+RESUME_SOFT_FRAMES = 75     # at the 50 Hz ACC_CMD rate
+RESUME_DECEL_MIN = -0.6     # m/s^2 comfort floor during the window
+RESUME_SOFT_ABORT = -2.0    # plan demand beyond this exits the window
 
 class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP, CP_SP):
@@ -47,6 +53,12 @@ class CarController(CarControllerBase):
     # minimal-brake (over set speed) latch, hysteresis state - see
     # _update_longitudinal (the bare threshold chatters on cluster noise)
     self.min_brake_latched = False
+    # post-gate soft-resume window: decel floor right after the session gate
+    # re-opens (gas-override exit, radar recovery, brake release). None until
+    # the first gate frame: boot has no "previous gate-down", so a session
+    # that is already up at startup never counts as a re-open.
+    self.resume_soft_frames = 0
+    self.long_gate_prev: bool | None = None
 
   def _update_torque_lateral(self, CC, CS):
     """Default torque path: steer via the LKAS_Output request in ACC_MPC_STATE (790).
@@ -345,6 +357,10 @@ class CarController(CarControllerBase):
       session_active = bool(radar.get("AccControlActive", 0)) and \
         bool(radar.get("AccReqNotStandstill", 0))
       long_active = CC.longActive and not CS.out.brakePressed and session_active
+      # gate edge -> arm the soft-resume window (see the clamp below)
+      if long_active and self.long_gate_prev is False:
+        self.resume_soft_frames = RESUME_SOFT_FRAMES
+      self.long_gate_prev = long_active
       # vendor: over the set speed (cluster scale) -> ask the VCU for at most
       # a coast/brake and raise the minimal-brake behavior bit. Latched with
       # hysteresis: the 2026-10-05 second drive (1154-1187 s) showed the bare
@@ -400,6 +416,22 @@ class CarController(CarControllerBase):
         if (not stopping and not starting and jerk_cmd <= -0.25 and demand <= 0.0 and
                 CS.out.aEgo - demand > 0.2):
           demand = min(demand, 0.2 * jerk_cmd)
+        # post-gate soft resume: route 00000012 (2026-12-13, 23 gas-override
+        # bursts, verified no lead within ±3 s of every release) - re-taking
+        # the session after the driver's gas came off drove 1.5-3.9 km/h of
+        # overshoot back to the set speed at up to -1.5 m/s^2 (the 松油门忽刹
+        # complaint), while the median -0.5 release never drew one. Floor the
+        # comfort band for a short window after the gate re-opens; the floor
+        # is additionally pinned to the wire baseline so a radar that was
+        # already braking through the override is never eased off, and a plan
+        # demand deeper than the abort threshold exits the window at once -
+        # emergency authority stays with the slew (ACCEL_SLEW_DOWN).
+        if self.resume_soft_frames > 0:
+          if demand < RESUME_SOFT_ABORT:
+            self.resume_soft_frames = 0
+          else:
+            demand = max(demand, min(RESUME_DECEL_MIN, self.accel_cmd_sent))
+            self.resume_soft_frames -= 1
         # slew limit against what is actually on the wire (which, through a
         # yield, was the radar's own command) - see ACCEL_SLEW_* above
         lo = self.accel_cmd_sent - ACCEL_SLEW_DOWN * 0.02
