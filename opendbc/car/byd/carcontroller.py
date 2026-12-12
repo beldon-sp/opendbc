@@ -162,7 +162,10 @@ class CarController(CarControllerBase):
     # - the exact two "LKAS Fault" drives. The vendor's STEER_ERROR_MAX=46
     # check (request vs MainTorque echo) is the missing piece: past it for
     # 0.2 s is "we are demanding, the EPS is NOT delivering" - stand down and
-    # hold the retry 3 s. Live-session steering tracks within ~20 counts of
+    # hold the retry STEER_ECHO_RETRY_HOLD_FRAMES (0.6 s of warning-free
+    # frames; the hold is frozen while SteerWarning is set, so recovery ~=
+    # EPS settle + 0.7 s - 2026-12-13 user spec: re-engage ASAP after any
+    # dropout). Live-session steering tracks within ~20 counts of
     # lag (28/2b clean traces), so 46 has >2x margin. Scoped to c=1 (the EPS
     # declared it is executing): the vendor's own c=0 WAIT stream carries
     # requests up to 193 with mt legitimately 0 until acceptance (route

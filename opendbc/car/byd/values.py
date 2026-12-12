@@ -89,7 +89,14 @@ class CarControllerParams:
   # 2.86 s (7--12e), our OBSERVED legit waits run to 4.1 s clean / 7.7 s next to an ACC bounce
   # (v2 road test) - 9 s stays clear of every healthy wait while capping the 1f-class stream
   # (45 s) into bounded duty cycles.
-  STEER_C0_RETRY_HOLD_FRAMES = 300   # 50 Hz: hold the retry burst 6 s after a c0 stand-down (or until c rises)
+  # 2026-12-13 user spec: after ANY lateral dropout the retry must come back
+  # ASAP (vendor parity is 60-80 ms). The hold is only a cool-down between
+  # retry attempts, not the protection: the stream into a refusing EPS is
+  # envelope-capped at +-200 (vendor streams up to 193 for 2.9 s clean), the
+  # 1f driver-fight latch class is guard A's output veto, and every retry
+  # re-enters the 9 s WAIT window as the primary bound. 1.2 s = 15x vendor
+  # parity, 5x faster than the old 6 s, still not back-to-back hammering.
+  STEER_C0_RETRY_HOLD_FRAMES = 60    # 50 Hz: hold the retry burst 1.2 s after a c0 stand-down (or until c rises)
   # The vendor streams Config=3 in EVERY session state - idle included
   # (route 00000037: 16 s of Cfg=3/Act=0/lanes 0/0 standby at boot, and
   # between every session). Lanes 0/0 make it standby, not an armed-silent
@@ -112,12 +119,17 @@ class CarControllerParams:
   # and the EPS echo diverge past it for STEER_ECHO_GUARD_FRAMES command
   # frames (0.2 s) - real steering lags the request by <=20 counts (win28
   # trace), a refusing/aborted EPS sits at 0 while demand grows - then hold
-  # the retry STEER_ECHO_RETRY_HOLD_FRAMES (3 s: long enough for the vendor
-  # 0.5 s warning cycle to clear, short enough that a real abort recovers
-  # "within seconds" once the EPS returns; guard B's 6 s hold stays the
-  # outer backstop for the sustained-c=0 case).
+  # the retry STEER_ECHO_RETRY_HOLD_FRAMES. 2026-12-13 user spec: re-engage
+  # ASAP after a dropout. The hold is FROZEN while SteerWarning is set
+  # (carcontroller decrements only on warning-clear frames), so the warning
+  # cycle itself is not what the hold sizes for - 0.6 s of healthy frames
+  # after the EPS settles is the margin (one full vendor warning cycle),
+  # then the ~60 ms re-burst. Total recovery ~= EPS settle + 0.7 s, vs the
+  # old settle + 3 s. The allow gate's not-SteerWarning check stays the
+  # real gate; guard B's 9 s WAIT stays the outer backstop for the
+  # sustained-c=0 case.
   STEER_ECHO_GUARD_FRAMES = 10
-  STEER_ECHO_RETRY_HOLD_FRAMES = 150
+  STEER_ECHO_RETRY_HOLD_FRAMES = 30
 
   # --- angle path (experimental 482), vendor tables verbatim ---
   ANGLE_RATE_LIMIT_UP = ([5., 10., 15.], [0.5, 2.0, 3.0])
