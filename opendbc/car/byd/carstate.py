@@ -96,6 +96,41 @@ class StuckPreparedWatchdog:
     return self.count >= frames
 
 
+class CruiseSetpointClassifier:
+  """Classifies ACC setpoint changes: user stalk button vs car-side rewrite.
+
+  The 宋 PLUS cluster's TSR / speed-limit assist ("限速联动") rewrites
+  ACC_HUD_ADAS.SetSpeed whenever it reads a new limit sign (2026-12-13 all-day
+  logs: ~134 such rewrites). openpilotLongitudinalControl then chases every
+  jump at full accel / full regen - the "没踩油门突然加速几次又停下" complaint.
+  The planner now ramps toward car-side changes gently, but user stalk presses
+  (RES / SET / CANCEL) must keep their instant response, so the two origins
+  must be told apart.
+
+  Classification: a setpoint change within USER_WINDOW of a RES/CANCEL button
+  press is user-side; anything else is car-side. The verdict is held (sticky)
+  until the next change so the 20 Hz planner can never miss the label of a
+  change it sees between two 100 Hz carState frames.
+  """
+
+  USER_WINDOW_FRAMES = 150  # 1.5 s at the 100 Hz card loop
+
+  def __init__(self):
+    self.prev_speed = None
+    self.btn_window = 0
+    self.car_side = False
+
+  def update(self, speed: float, res_btn_rising: bool, cancel_btn_rising: bool) -> bool:
+    if res_btn_rising or cancel_btn_rising:
+      self.btn_window = self.USER_WINDOW_FRAMES
+    else:
+      self.btn_window = max(0, self.btn_window - 1)
+    if self.prev_speed is not None and abs(speed - self.prev_speed) > 1e-3:
+      self.car_side = self.btn_window == 0
+    self.prev_speed = speed
+    return self.car_side
+
+
 class CarState(CarStateBase):
   def __init__(self, CP, CP_SP):
     super().__init__(CP, CP_SP)
@@ -116,6 +151,7 @@ class CarState(CarStateBase):
     self.cruise_activated = False
     self.torque_failed = False
     self.stuck_watchdog = StuckPreparedWatchdog(CarControllerParams.STEER_STUCK_PREP_FRAMES)
+    self.setpoint_classifier = CruiseSetpointClassifier()
     self.steer_error = 0
     self.res_btn_pressed = False
     self.counter_pcm_buttons = 0
@@ -333,6 +369,14 @@ class CarState(CarStateBase):
     self.cancel_btn_prev = self.cancel_btn_pressed
     self.cancel_btn_pressed = bool(cp.vl["PCM_BUTTONS"]["BTN_AccCancel"])
     self.counter_pcm_buttons = cp.vl["PCM_BUTTONS"]["Counter"]
+
+    # setpoint origin classification for the planner's gentle car-side ramp
+    # (custom.CarStateSP.cruiseSpeedChangedCarSide): user RES/CANCEL presses
+    # keep the instant chase; cluster TSR rewrites get ramped
+    ret_sp.cruiseSpeedChangedCarSide = self.setpoint_classifier.update(
+      ret.cruiseState.speed,
+      self.res_btn_pressed and not self.res_btn_prev,
+      self.cancel_btn_pressed and not self.cancel_btn_prev)
 
     stock_acc_on = acc_control_active or acc_state in (2, 3, 5)
     # vendor parity (op_byd decompile 2026-10-05): the arm is re-judged EVERY
