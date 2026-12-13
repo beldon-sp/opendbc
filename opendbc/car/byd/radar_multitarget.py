@@ -7,7 +7,9 @@ Structure per docs/byd-radar-slot67-2026-10-18.md (415-segment reverse):
     over b1..b7 - verified 100% on the 415-segment archive and re-verified on
     the probe carrier (tools/byd/radar_probe_run.py CRC self-check).
   - b1 = global cycle counter, step 0x11, identical on every address of a
-    cycle; it is the cycle-boundary key (no cross-cycle mixing).
+    cycle; it is the cycle-boundary key (no cross-cycle mixing). The counter
+    is 16-cycle periodic: the group's last step reads +0x1 (wrap, PINNED
+    2026-12-13) and is a clean boundary, not a break.
   - Block C (0x380-0x397): 6 objects x 4 frames, stride 4. F0 carries the
     distance x11 = bits 16..26 of (b3&0xF)<<8|b2, decoded by the engine as
     d = 0.062319*x - 1.671 (PINNED 2026-10-31: probe ladder + vendor
@@ -48,6 +50,13 @@ CRC_INIT = 0xFF
 CRC_XOROUT = 0xFF
 COUNTER_STEP = 0x11          # b1 global cycle counter step
 CYCLE_PERIOD_S = 0.06716     # 14.9 Hz table scan
+# b1 wrap delta - PINNED 2026-12-13 (all-day road archive, radar_counter_breaks
+# anatomy on 1b-10 / 20-3): b1 is 16-cycle periodic - 15 steps of +0x11 then a
+# wrap frame whose delta reads +0x1 (15*17+1 = 256 == 0 mod 256). 56/56 breaks
+# were delta 0x1 with a COMPLETE 60-address buffer at exact 1.07 s periodicity,
+# i.e. the radar skipped nothing - the in-flight cycle is finished and the wrap
+# frame simply opens the next group. Any other delta is a true anomaly.
+COUNTER_WRAP_DELTA = 0x01
 
 # --- block layout (pinned structure; fields per docs/byd-radar-slot67) -------
 BLOCK_B_ADDRS = tuple(a for a in range(0x340, 0x34B) if a not in (0x342, 0x345, 0x348))
@@ -282,12 +291,16 @@ class MultitargetDecoder:
         if self.cycle_b1 is None:
           self._start_cycle(b1)
         elif b1 != self.cycle_b1:
-          if (b1 - self.cycle_b1) % 256 != COUNTER_STEP:
+          delta = (b1 - self.cycle_b1) % 256
+          if delta == COUNTER_STEP or delta == COUNTER_WRAP_DELTA:
+            # clean boundary: finish the in-flight cycle, open the next one.
+            # The wrap (delta 0x1) previously dropped a COMPLETE cycle every
+            # 16 cycles (~6.2% of all cycles) as a counter break.
+            done.extend(self._finish_cycle())
+          else:
             # counter break: the in-flight cycle dies unannounced (spec)
             self.stats['counter_breaks'] += 1
             self.buf = {}
-          else:
-            done.extend(self._finish_cycle())
           self._start_cycle(b1)
         block = ('B' if address in BLOCK_B_ADDRS else
                  'C' if address in BLOCK_C_ADDRS else 'D')
