@@ -108,6 +108,20 @@ class CarControllerParams:
   # a different state: cycle it after 1.2 s (ramp 80 ms + hold 1.2 s + burst
   # ~= 2.4 s worst-case dead time, vs the observed 9-14 s).
   STEER_C0_REFUSE_WAIT_FRAMES = 60   # 50 Hz: 1.2 s of Active=1 + c=0 + LKAS_Prepared -> forced reset cycle
+  # Stuck-prepared driver alert (2026-12-13 14:14, route 0000001b seg11):
+  # the guard-B reset cycle ran EXACTLY as designed against the stuck EPS
+  # (1.2 s detect -> 80 ms ramp -> ~0.9 s Active=0 silence -> fresh burst,
+  # every ~2.4 s) and the EPS still refused EVERY burst - sat at
+  # Prepared=1 + c=0 + mt=0 for ~30 s while the driver, unwarned, took ~12 s
+  # to notice a 1.4 m line-crossing drift. Only driver input (brake / wheel
+  # torque) unsticks it. Normal engage waits run Prepared=0 (route 36), and
+  # brake refusals are legal for 16 s under braking (route 4) - so after
+  # 2.0 s of this exact signature (brake-excluded, EPS-frame counted) op
+  # declares steerFaultTemporary: the driver gets the audible
+  # steerTempUnavailable alert, lateral stands down, and the saturated
+  # +-200 stream into the refusing EPS stops (the residue that escalates
+  # err=2 -> TorqueFailed latch). 100 EPS frames = 2.0 s at 50 Hz.
+  STEER_STUCK_PREP_FRAMES = 100      # 50 Hz EPS frames: 2.0 s of Prepared=1 + c=0 + mt=0 (no brake) -> steerFaultTemporary
   # The vendor streams Config=3 in EVERY session state - idle included
   # (route 00000037: 16 s of Cfg=3/Act=0/lanes 0/0 standby at boot, and
   # between every session). Lanes 0/0 make it standby, not an armed-silent

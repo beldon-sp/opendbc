@@ -27,6 +27,33 @@ BOOT_LATCH_HOLD_TIME = 15.0  # seconds
 AVAIL_FALL_DEBOUNCE_TIME = 0.5  # seconds of card loop (100 Hz)
 
 
+class StuckPreparedWatchdog:
+  """Stuck-prepared refusal detector (see CarControllerParams.STEER_STUCK_PREP_FRAMES).
+
+  Counts NEW EPS 0x318 frames (4-bit rolling Counter dedups the 100 Hz card
+  loop seeing each 50 Hz frame twice) whose signature is
+  Prepared=1 + CruiseActivated=0 + |MainTorque|<20 with no brake press.
+  Fires steerFaultTemporary after STEER_STUCK_PREP_FRAMES consecutive such
+  frames; any signature break resets it. Brake refusals (route 4: 16 s of
+  c=0/mt=0 under braking) and normal engage waits (Prepared=0, route 36)
+  never accumulate.
+  """
+
+  def __init__(self, frames: int):
+    self.frames = frames
+    self.count = 0
+    self.last_counter = None
+
+  def update(self, prepared: bool, cruise_activated: bool, main_torque: float,
+             brake_pressed: bool, counter: int) -> bool:
+    new_frame = self.last_counter is None or counter != self.last_counter
+    self.last_counter = counter
+    stuck = bool(prepared) and not bool(cruise_activated) and abs(int(main_torque)) < 20 and not bool(brake_pressed)
+    if new_frame:
+      self.count = self.count + 1 if stuck else 0
+    return self.count >= self.frames
+
+
 class CarState(CarStateBase):
   def __init__(self, CP, CP_SP):
     super().__init__(CP, CP_SP)
@@ -46,6 +73,7 @@ class CarState(CarStateBase):
     # stream, not a session to keep storming at
     self.cruise_activated = False
     self.torque_failed = False
+    self.stuck_watchdog = StuckPreparedWatchdog(CarControllerParams.STEER_STUCK_PREP_FRAMES)
     self.steer_error = 0
     self.res_btn_pressed = False
     self.counter_pcm_buttons = 0
@@ -362,6 +390,15 @@ class CarState(CarStateBase):
     # alerts the driver and blocks engagement instead of silently not steering;
     # the controller additionally stands down on the same bit.
     ret.steerFaultPermanent = bool(cp.vl["ACC_EPS_STATE"]["TorqueFailed"])
+
+    # stuck-prepared refusal watchdog (see StuckPreparedWatchdog + values.py
+    # STEER_STUCK_PREP_FRAMES): 2 s of Prepared=1 + c=0 + mt=0 (no brake)
+    # means the EPS is refusing every retry burst - alert the driver NOW
+    # instead of letting the drift run silently to a line crossing.
+    ret.steerFaultTemporary = self.stuck_watchdog.update(
+      self.lkas_prepared, self.cruise_activated,
+      int(cp.vl["ACC_EPS_STATE"]["MainTorque"]), ret.brakePressed,
+      int(cp.vl["ACC_EPS_STATE"]["Counter"]))
 
     return ret, ret_sp
 
