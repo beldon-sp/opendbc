@@ -33,7 +33,9 @@ Decoding discipline (spec byd-radar-multitarget-decode):
     this a LOW-QUALITY source (D4: b7 stays the primary vRel; slot points
     are lateral context / secondary targets / cut-in capture).
   - Empty slots (all-zero payload) never produce points; range-edge counts
-    (x==0xFFF for C, x==0xFF for B) are the ④a-style loss band -> invalid.
+    (x==0xFFF for C, x==0xFF for B) and the parked max-range sentinel
+    (x11>=2046 with bit27 clear, PINNED 2026-12-13 road archive) are the
+    ④a-style loss band -> invalid.
   - Track identity is slot algebra with distance-gated pairing: a target that
     moves between object rows keeps its trackId while |Δd| stays plausible;
     when pairing fails the old id dies and a new one is born (no reuse).
@@ -76,6 +78,13 @@ C_DIST_SCALE = 0.062319      # m per count (engine decode)
 C_DIST_OFFSET = -1.671       # m
 C_DIST_MIN_M = 0.0           # decode floor (x11 below ~27 decodes negative)
 C_DIST_MAX_M = 125.9         # 0.062319*2047 - 1.671
+# parked "no target / max-range" sentinel - PINNED 2026-12-13 (all-day road
+# archive, 163 segments / logs/2026-12-13 radar_scan + radar_far_deepdive):
+# with bit27 CLEAR the wire parks at x11=2046 (d=125.8 m) on ~36-52% of
+# non-empty F0 frames - 1,788/1,789 of the deepdive segments' d>=60 traffic
+# was exactly x11=2046, i.e. NOT targets. x11 >= 2046 (2046 parked sentinel,
+# 2047 full-scale with bit27 clear) is the max-range band -> invalid.
+C_DIST_SENTINEL_X11 = 2046
 B_DIST_SCALE = 0.1           # b3, 8 bit, range 25.5 m near-field coarse
 
 # lateral y decode - PINNED 2026-11-02 (byd-radar-y-wire-port 2.7 定案).
@@ -178,7 +187,8 @@ class MultitargetDecoder:
         x11 = raw & 0x7FF                  # 11-bit distance; bit27 = state
         d = x11 * C_DIST_SCALE + C_DIST_OFFSET
         empty = raw == 0
-        edge = (raw & 0x800) != 0 or not (C_DIST_MIN_M <= d <= C_DIST_MAX_M)
+        edge = ((raw & 0x800) != 0 or x11 >= C_DIST_SENTINEL_X11 or
+                not (C_DIST_MIN_M <= d <= C_DIST_MAX_M))
         d = d if not empty and not edge else None
         # lateral code (same F0 frame, bits 35..45): y_rel only inside the
         # trusted band - outside it the vision gate has no support (NaN stays)
