@@ -97,6 +97,17 @@ class CarControllerParams:
   # re-enters the 9 s WAIT window as the primary bound. 1.2 s = 15x vendor
   # parity, 5x faster than the old 6 s, still not back-to-back hammering.
   STEER_C0_RETRY_HOLD_FRAMES = 60    # 50 Hz: hold the retry burst 1.2 s after a c0 stand-down (or until c rises)
+  # Refused-session fast cycle (2026-12-13 routes 36/41, doc pass6-pass10):
+  # the EPS can drop an executing session mid-drive and then sit at
+  # LKAS_Prepared=1 + CruiseActivated=0 for 9-14 s, silently ignoring a
+  # saturated request (mt=0, zero fault bits) - the two "横向突然不控车"
+  # incidents. Only a FULL Active=0 gap + fresh ReqPrepare burst re-arms it
+  # (proven twice: the driver's brake press and the MADS pause both recover
+  # within ~0.4 s via exactly that path). The 9 s WAIT above is the right
+  # bound for the engage-wait phase, but a prepared-and-refusing session is
+  # a different state: cycle it after 1.2 s (ramp 80 ms + hold 1.2 s + burst
+  # ~= 2.4 s worst-case dead time, vs the observed 9-14 s).
+  STEER_C0_REFUSE_WAIT_FRAMES = 60   # 50 Hz: 1.2 s of Active=1 + c=0 + LKAS_Prepared -> forced reset cycle
   # The vendor streams Config=3 in EVERY session state - idle included
   # (route 00000037: 16 s of Cfg=3/Act=0/lanes 0/0 standby at boot, and
   # between every session). Lanes 0/0 make it standby, not an armed-silent
@@ -130,6 +141,14 @@ class CarControllerParams:
   # sustained-c=0 case.
   STEER_ECHO_GUARD_FRAMES = 10
   STEER_ECHO_RETRY_HOLD_FRAMES = 30
+  # Echo tracking window (2026-12-13 route 36 false positive): a fast demand
+  # swing (0.67->0.32 in 0.3 s) makes the EPS legitimately lag the request by
+  # >46 counts for ~0.4 s - the old instantaneous |apply - echo| check read
+  # that as a mid-session abort, stood down, and the refusing-session saga
+  # followed. A real abort (mt -> 0 under steady demand) diverges from the
+  # ENTIRE recent demand window; a lagging echo still matches some frame
+  # within it. 15 frames = 0.3 s of EPS tracking lag.
+  STEER_ECHO_DEMAND_LAG_FRAMES = 15
 
   # --- angle path (experimental 482), vendor tables verbatim ---
   ANGLE_RATE_LIMIT_UP = ([5., 10., 15.], [0.5, 2.0, 3.0])

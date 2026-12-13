@@ -43,8 +43,10 @@ class CarController(CarControllerBase):
     self.conflict_frames = 0  # entry debounce (a momentary demand flip must not flap it)
     self.c0_frames = 0        # B: frames of Active=1 with EPS CruiseActivated=0
     self.c0_hold_frames = 0   # B: re-arm hold after a c0 stand-down
+    self.c0_prep_frames = 0   # B: frames of the above while the EPS echoes LKAS_Prepared (refused session)
     self.echo_frames = 0      # C: request-vs-Echo divergence streak (root cause 18)
     self.echo_hold_frames = 0  # C: re-arm hold after an echo stand-down
+    self.demand_hist = []     # C: recent demand window - echo divergence is judged against it
 
     # longitudinal output state: the accel value actually last broadcast on
     # 0x32E (m/s^2, OP units) - the reference the slew limiter ramps from so
@@ -156,11 +158,24 @@ class CarController(CarControllerBase):
     # rack anyway (mt=0 across the whole 1f storm).
     if self.lkas_active and not CS.cruise_activated and not brake_yield:
       self.c0_frames += 1
+      # refused-session fast cycle (routes 36/41): the EPS can sit Prepared=1
+      # + c=0 for 9-14 s ignoring a saturated request with zero fault bits.
+      # LKAS_Prepared echoes our own prepare burst, so prepared+c=0 while we
+      # keep streaming means "requested, refused". Only a full Active=0 gap
+      # re-arms it (proven by the brake/MADS recoveries) - force the same
+      # reset cycle guard B produces, just 7.5x sooner than the 9 s WAIT.
+      if CS.lkas_prepared:
+        self.c0_prep_frames += 1
+      else:
+        self.c0_prep_frames = 0
     else:
       self.c0_frames = 0
-    if self.c0_frames >= CarControllerParams.STEER_C0_WAIT_FRAMES:
+      self.c0_prep_frames = 0
+    if self.c0_frames >= CarControllerParams.STEER_C0_WAIT_FRAMES or \
+       self.c0_prep_frames >= CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES:
       self.c0_hold_frames = CarControllerParams.STEER_C0_RETRY_HOLD_FRAMES
       self.c0_frames = 0
+      self.c0_prep_frames = 0
     if CS.cruise_activated:
       self.c0_hold_frames = 0
     elif self.c0_hold_frames > 0:
@@ -183,9 +198,21 @@ class CarController(CarControllerBase):
     # requests up to 193 with mt legitimately 0 until acceptance (route
     # 7--12e, 415 frames) - clipping that would break the handshake, and it
     # is guard B's domain anyway.
+    #
+    # The divergence is judged against the recent demand WINDOW, not the
+    # instantaneous request (route 36, 2026-12-13): a fast demand swing makes
+    # the EPS legitimately lag >46 counts for ~0.4 s - the instantaneous
+    # check read that as an abort, stood down, and the refusing-session saga
+    # followed. A lagging echo still matches SOME frame in the window; a real
+    # abort (mt -> 0 under sustained demand) diverges from all of it.
+    self.demand_hist.append(demand)
+    if len(self.demand_hist) > CarControllerParams.STEER_ECHO_DEMAND_LAG_FRAMES:
+      self.demand_hist.pop(0)
+    echo_tracked = len(self.demand_hist) == CarControllerParams.STEER_ECHO_DEMAND_LAG_FRAMES and \
+      min(abs(int(CS.out.steeringTorqueEps) - d) for d in self.demand_hist) <= CarControllerParams.STEER_ERROR_MAX
     echo_err = abs(self.apply_torque_last - int(CS.out.steeringTorqueEps))
     if self.lkas_active and CS.cruise_activated and abs(self.apply_torque_last) > 15 and \
-       echo_err > CarControllerParams.STEER_ERROR_MAX:
+       echo_err > CarControllerParams.STEER_ERROR_MAX and not echo_tracked:
       self.echo_frames += 1
       if self.echo_frames >= CarControllerParams.STEER_ECHO_GUARD_FRAMES:
         self.echo_frames = 0
