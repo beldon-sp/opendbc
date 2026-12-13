@@ -193,6 +193,12 @@ class CarInterface(CarInterfaceBase):
       # only the actuator delay carries over.
       # v4b: 0.25 made accel/jerk too punchy (出弯猛冲); back off to 0.40.
       ret.longitudinalActuatorDelay = 0.40
+      # v9 (2026-12-13): LongControl's stopping state ramps the accel demand
+      # DOWN to CP.stopAccel (-2.0 default) at 1 m/s2/s once should_stop flips -
+      # on the DM-i blended-brake that reads as a final grab at <2 km/h
+      # (route 20 seg1 15:49: -0.65 @ 2.1 km/h -> -2.0 within 1.3 s, the
+      # "harsh stop"). -1.2 caps the end-of-stop bite and the standstill hold.
+      ret.stopAccel = -1.2
 
     return ret
 
