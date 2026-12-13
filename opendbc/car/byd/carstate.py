@@ -30,28 +30,70 @@ AVAIL_FALL_DEBOUNCE_TIME = 0.5  # seconds of card loop (100 Hz)
 class StuckPreparedWatchdog:
   """Stuck-prepared refusal detector (see CarControllerParams.STEER_STUCK_PREP_FRAMES).
 
-  Counts NEW EPS 0x318 frames (4-bit rolling Counter dedups the 100 Hz card
-  loop seeing each 50 Hz frame twice) whose signature is
-  Prepared=1 + CruiseActivated=0 + |MainTorque|<20 with no brake press.
-  Fires steerFaultTemporary after STEER_STUCK_PREP_FRAMES consecutive such
-  frames; any signature break resets it. Brake refusals (route 4: 16 s of
-  c=0/mt=0 under braking) and normal engage waits (Prepared=0, route 36)
-  never accumulate.
+  Counts NEW EPS 0x318 frames whose signature is Prepared=1 + CruiseActivated=0
+  + |MainTorque|<20 with no brake press. Fires steerFaultTemporary after
+  STEER_STUCK_PREP_FRAMES consecutive such frames; any signature break resets
+  it. Brake refusals (route 4: 16 s of c=0/mt=0 under braking) and normal
+  engage waits (Prepared=0, route 36) never accumulate.
+
+  New-frame detection: some platforms ship this EPS with a CONSTANT 4-bit
+  Counter (route 1e seg14 2026-12-13: byte6 nibble pinned at 15 for the whole
+  drive, 991 signature frames never advanced the count -> the watchdog never
+  fired and the driver got 48.8 s of silent refusal). Detect a non-rolling
+  counter and fall back to counting update() calls at the card loop rate,
+  doubling the threshold to keep the same wall-clock time. On a rolling
+  platform a frozen counter (stale message after a CAN dropout) stops
+  accumulating instead.
   """
+
+  # update() calls with an unchanged counter before declaring the counter
+  # non-rolling / the message stale (~0.5 s at the 100 Hz card loop; normal
+  # 50 Hz frame duplication never exceeds a few consecutive calls)
+  STUCK_COUNTER_CALLS = 50
+
+  # signature-break tolerance: the refusal stream is NOT perfectly clean -
+  # route 1e seg14 (2026-12-13 15:22) shows the EPS interleaving a 2-frame
+  # b0=8/b0=10 self-report flicker every ~1.5 s inside an otherwise solid
+  # prep=1/act=0/mt=0 refusal (17 s window, 769 clean frames, longest run
+  # 1.5 s). A strict consecutive count maxed out at 74 and never reached the
+  # threshold, so the driver got zero alerts for 48.8 s. Tolerate breaks up
+  # to this many frames (0.2 s); a REAL break (recovered session = act=1
+  # sustained, sustained prep=0 engage wait, braking) exceeds it and resets.
+  SIGNATURE_BREAK_TOLERANCE_FRAMES = 10
 
   def __init__(self, frames: int):
     self.frames = frames
     self.count = 0
+    self.break_count = 0
     self.last_counter = None
+    self.ever_rolled = False
+    self.same_calls = 0
 
   def update(self, prepared: bool, cruise_activated: bool, main_torque: float,
              brake_pressed: bool, counter: int) -> bool:
-    new_frame = self.last_counter is None or counter != self.last_counter
+    if self.last_counter is None:
+      new_frame = True
+    elif counter != self.last_counter:
+      new_frame = True
+      self.ever_rolled = True
+      self.same_calls = 0
+    else:
+      self.same_calls += 1
+      # constant-counter platform: every call is a sample; rolling platform
+      # with a frozen counter (stale CAN frame): stop accumulating
+      new_frame = not self.ever_rolled
     self.last_counter = counter
     stuck = bool(prepared) and not bool(cruise_activated) and abs(int(main_torque)) < 20 and not bool(brake_pressed)
     if new_frame:
-      self.count = self.count + 1 if stuck else 0
-    return self.count >= self.frames
+      if stuck:
+        self.count += 1
+        self.break_count = 0
+      else:
+        self.break_count += 1
+        if self.break_count > self.SIGNATURE_BREAK_TOLERANCE_FRAMES:
+          self.count = 0
+    frames = self.frames * (2 if not self.ever_rolled else 1)
+    return self.count >= frames
 
 
 class CarState(CarStateBase):
