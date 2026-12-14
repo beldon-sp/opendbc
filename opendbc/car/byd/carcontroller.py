@@ -69,16 +69,7 @@ class CarController(CarControllerBase):
     # present threshold (0 = off, gray-roll value 400 = 8 counts/frame). Read
     # once at init like BydBlinkerStalkSwap - restart to pick up changes.
     self.driver_slew_counts = 0
-    try:
-      with open('/data/params/BYDDriverPresentSlewLimit') as f:
-        _slew = int(f.read().strip())
-    except Exception:
-      try:
-        from openpilot.common.params import Params
-        _v = Params().get('BYDDriverPresentSlewLimit', block=False)
-        _slew = int(_v) if _v is not None else 0
-      except Exception:
-        _slew = 0
+    _slew = _read_int_param('BYDDriverPresentSlewLimit')
     if _slew > 0:
       # 50 Hz command rate; keep >= 1 count so a nonzero param is never a no-op,
       # never looser than the vendor step (16/frame)

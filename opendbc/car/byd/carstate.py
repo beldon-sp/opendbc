@@ -70,7 +70,13 @@ class StuckPreparedWatchdog:
   # C4 curve bypass: EPS frames of refusal signature in a real curve before
   # firing early (0.6 s at 50 Hz) - shorter than the err2 path's window
   # because the curve verdict alone (no EPS fault-bit lead) is a weaker
-  # confirmation, but still 3x sooner than the default 2 s
+  # confirmation, but still 3x sooner than the default 2 s. Gated behind
+  # seen_active: the stuck signature (prep=1 + act=0 + mt=0) is IDENTICAL to
+  # a first-engage handshake — the LKAS_Prepared bit echoes our own burst and
+  # act only rises after acceptance — so without the gate, a curve-entry
+  # engage whose EPS takes >0.6 s to activate would fire a false audible
+  # alert. The err2 path needs no gate: err=2 is an EPS fault bit that a
+  # clean handshake never sets.
   CURVE_BYPASS_FRAMES = 30
 
   def __init__(self, frames: int):
@@ -80,6 +86,10 @@ class StuckPreparedWatchdog:
     self.last_counter = None
     self.ever_rolled = False
     self.same_calls = 0
+    # set once the EPS declared an executing session (act=1) since process
+    # start; gates the curve bypass (see comment above). Like every other
+    # field, reset with the instance (new process = new ignition).
+    self.seen_active = False
 
   def update(self, prepared: bool, cruise_activated: bool, main_torque: float,
              brake_pressed: bool, counter: int, err2_lead: bool = False,
@@ -96,6 +106,10 @@ class StuckPreparedWatchdog:
       # with a frozen counter (stale CAN frame): stop accumulating
       new_frame = not self.ever_rolled
     self.last_counter = counter
+    if cruise_activated:
+      # the EPS declared an executing session at least once: later stuck
+      # signatures are refusals of a LIVE session, not engage handshakes
+      self.seen_active = True
     stuck = bool(prepared) and not bool(cruise_activated) and abs(int(main_torque)) < 20 and not bool(brake_pressed)
     if new_frame:
       if stuck:
@@ -109,14 +123,16 @@ class StuckPreparedWatchdog:
         # of the confirmed signature, jump the count so this update fires.
         # steerFaultTemporary is non-latching (controlsd.py:133 -> latActive=0
         # + steerTempUnavailable alert); the C3 gap geometry retries under it,
-        # and the alert self-clears on re-activation.
-        # C4 curve bypass: in a real curve (yaw-rate-derived curvature past
-        # STEER_CURVE_EXIT_K at speed) lateral control matters most and the
-        # refused-gap class is least acceptable - after CURVE_BYPASS_FRAMES
-        # (0.6 s) of the refusal signature, fire immediately. Same
-        # non-latching soft-alert chain as the err2-lead path.
+        # and the alert self-clears on re-activation. Unlike the curve path,
+        # no seen_active gate: err=2 is an EPS fault bit, never raised by a
+        # clean handshake, so a boot-engage refusal is still a real refusal.
+        # C4 curve bypass: after CURVE_BYPASS_FRAMES (0.6 s) of the refusal
+        # signature IN A REAL CURVE, fire early - lateral control matters
+        # most there. Gated on seen_active: without it, a curve-entry first
+        # engage with a slow EPS would false-fire (same signature, no fault
+        # bit behind it).
         if (err2_lead and self.count >= self.ERR2_LEAD_FRAMES) or \
-           (curve and self.count >= self.CURVE_BYPASS_FRAMES):
+           (curve and self.seen_active and self.count >= self.CURVE_BYPASS_FRAMES):
           self.count = self.frames * 2  # >= both the rolling and 2x thresholds
       else:
         self.break_count += 1
@@ -546,8 +562,8 @@ class CarState(CarStateBase):
     # classification so post-drive grep separates "EPS kicked us (err=2 led)"
     # from silent refusals (boot-engage class) without new cereal fields.
     if self.prev_cruise_activated and not self.cruise_activated and raw_main and not ret.brakePressed:
-      carlog.warning(f"BYD EPS refusal onset: boot={self.boot_frames} err2_lead={self.err2_hold_ticks > 0} "
-                     f"mt={int(cp.vl['ACC_EPS_STATE']['MainTorque'])} drv={int(ret.steeringTorque)} "
+      carlog.warning(f"BYD EPS refusal onset: boot={self.boot_frames} err2_lead={self.err2_hold_ticks > 0} " +
+                     f"mt={int(cp.vl['ACC_EPS_STATE']['MainTorque'])} drv={int(ret.steeringTorque)} " +
                      f"v={ret.vEgo * 3.6:.0f}")
     self.prev_cruise_activated = self.cruise_activated
 
