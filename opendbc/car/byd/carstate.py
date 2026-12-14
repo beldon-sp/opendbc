@@ -62,6 +62,17 @@ class StuckPreparedWatchdog:
   # sustained, sustained prep=0 engage wait, braking) exceeds it and resets.
   SIGNATURE_BREAK_TOLERANCE_FRAMES = 10
 
+  # C4 err2-lead fast path: EPS frames of confirmed kicked-session signature
+  # before firing steerFaultTemporary early (0.1 s at 50 Hz) instead of the
+  # full STEER_STUCK_PREP_FRAMES 2 s wait
+  ERR2_LEAD_FRAMES = 5
+
+  # C4 curve bypass: EPS frames of refusal signature in a real curve before
+  # firing early (0.6 s at 50 Hz) - shorter than the err2 path's window
+  # because the curve verdict alone (no EPS fault-bit lead) is a weaker
+  # confirmation, but still 3x sooner than the default 2 s
+  CURVE_BYPASS_FRAMES = 30
+
   def __init__(self, frames: int):
     self.frames = frames
     self.count = 0
@@ -71,7 +82,8 @@ class StuckPreparedWatchdog:
     self.same_calls = 0
 
   def update(self, prepared: bool, cruise_activated: bool, main_torque: float,
-             brake_pressed: bool, counter: int) -> bool:
+             brake_pressed: bool, counter: int, err2_lead: bool = False,
+             curve: bool = False) -> bool:
     if self.last_counter is None:
       new_frame = True
     elif counter != self.last_counter:
@@ -89,6 +101,23 @@ class StuckPreparedWatchdog:
       if stuck:
         self.count += 1
         self.break_count = 0
+        # C4 fast path (docs/refusal-storm-fix-2026-12-14.md): the mid-storm
+        # onset signature is SteerErrorCode=2 LED the act 1->0 drop (the C1
+        # hold window proves the lead). That is the EPS actively kicking a
+        # live session - not an engage wait - so don't ride out the full 2 s
+        # nominal-active zero-torque window: after ERR2_LEAD_FRAMES (0.1 s)
+        # of the confirmed signature, jump the count so this update fires.
+        # steerFaultTemporary is non-latching (controlsd.py:133 -> latActive=0
+        # + steerTempUnavailable alert); the C3 gap geometry retries under it,
+        # and the alert self-clears on re-activation.
+        # C4 curve bypass: in a real curve (yaw-rate-derived curvature past
+        # STEER_CURVE_EXIT_K at speed) lateral control matters most and the
+        # refused-gap class is least acceptable - after CURVE_BYPASS_FRAMES
+        # (0.6 s) of the refusal signature, fire immediately. Same
+        # non-latching soft-alert chain as the err2-lead path.
+        if (err2_lead and self.count >= self.ERR2_LEAD_FRAMES) or \
+           (curve and self.count >= self.CURVE_BYPASS_FRAMES):
+          self.count = self.frames * 2  # >= both the rolling and 2x thresholds
       else:
         self.break_count += 1
         if self.break_count > self.SIGNATURE_BREAK_TOLERANCE_FRAMES:
@@ -498,10 +527,17 @@ class CarState(CarStateBase):
     # STEER_STUCK_PREP_FRAMES): 2 s of Prepared=1 + c=0 + mt=0 (no brake)
     # means the EPS is refusing every retry burst - alert the driver NOW
     # instead of letting the drift run silently to a line crossing.
+    # C4 curve bypass input: yaw-rate-derived curvature (1/m). yawRate is the
+    # 0x222 body yaw (validated against kinematic yaw, docs/byd-carrot2-
+    # reference-2026-10-21.md s7.6); below STEER_CURVE_EXIT_VMIN the ratio is
+    # noise-dominated so it never counts as a curve.
+    curve = ret.vEgo > CarControllerParams.STEER_CURVE_EXIT_VMIN and \
+      abs(ret.yawRate) / ret.vEgo > CarControllerParams.STEER_CURVE_EXIT_K
     ret.steerFaultTemporary = self.stuck_watchdog.update(
       self.lkas_prepared, self.cruise_activated,
       int(cp.vl["ACC_EPS_STATE"]["MainTorque"]), ret.brakePressed,
-      int(cp.vl["ACC_EPS_STATE"]["Counter"]))
+      int(cp.vl["ACC_EPS_STATE"]["Counter"]),
+      err2_lead=self.err2_hold_ticks > 0, curve=curve)
 
     # Refusal onset attribution (C1, see the err2 hold above): a genuine
     # mid-session EPS kick = act 1->0 while the driver still has ACC main on
