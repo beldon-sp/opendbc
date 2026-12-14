@@ -7,6 +7,23 @@ from opendbc.car.byd.values import USE_ANGLE_STEERING, CarControllerParams
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
+
+def _read_int_param(name: str) -> int:
+  """Init-time param read (d_tmp file first, Params() fallback): these knobs
+  are read ONCE at CarController init like BydBlinkerStalkSwap - restart to
+  pick up changes. Missing/unparsable = 0 (feature off, current behavior)."""
+  try:
+    with open(f'/data/params/{name}') as f:
+      return int(f.read().strip())
+  except Exception:
+    try:
+      from openpilot.common.params import Params
+      v = Params().get(name, block=False)
+      return int(v) if v is not None else 0
+    except Exception:
+      return 0
+
+
 # Accel command slew limit (m/s^3), applied at the 50 Hz ACC_CMD rate. The
 # vendor's own plan derives JerkUpper/Lower from its jerk and never steps the
 # accel; we previously plugged the 100 Hz controller output straight into
@@ -66,6 +83,25 @@ class CarController(CarControllerBase):
       # 50 Hz command rate; keep >= 1 count so a nonzero param is never a no-op,
       # never looser than the vendor step (16/frame)
       self.driver_slew_counts = max(1, min(16, round(_slew / 50)))
+
+    # C3 refused-retry escalation (docs/refusal-storm-fix-2026-12-14.md,
+    # revised design): BYDRefusedGapMs > 0 activates the escalated geometry —
+    # first refusal keeps the 1.2 s fast cycle (transient class, vendor
+    # re-burst parity), every later refusal in the same saga holds the
+    # Active=0 gap BYDRefusedGapMs (gray value 4000 = the measured 3.5-4.2 s
+    # EPS self-heal band) so the next ReqPrepare burst lands on a healed EPS
+    # instead of inside the refusal window (old behavior: 1.2 s retry into
+    # the wound -> 8-21 s storms, 4-22 failed rounds). 0 = off (default,
+    # present fast-cycle behavior) until the replay/road A/B. Read once at
+    # init like BYDDriverPresentSlewLimit - restart to pick up changes.
+    self.refused_gap_counts = 0
+    _gap_ms = _read_int_param('BYDRefusedGapMs')
+    if _gap_ms > 0:
+      self.refused_gap_counts = max(CarControllerParams.STEER_C0_RETRY_HOLD_FRAMES,
+                                    min(2 * CarControllerParams.STEER_C0_REFUSE_ESCALATED_HOLD_FRAMES,
+                                        round(_gap_ms / 20)))
+    self.refused_cycles = 0        # reset-cycle count in the current refusal saga
+    self.refused_gap_frames = 0    # frames of escalated hold in the current gap
 
     # longitudinal output state: the accel value actually last broadcast on
     # 0x32E (m/s^2, OP units) - the reference the slew limiter ramps from so
@@ -192,11 +228,42 @@ class CarController(CarControllerBase):
       self.c0_prep_frames = 0
     if self.c0_frames >= CarControllerParams.STEER_C0_WAIT_FRAMES or \
        self.c0_prep_frames >= CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES:
-      self.c0_hold_frames = CarControllerParams.STEER_C0_RETRY_HOLD_FRAMES
+      # C3: first REFUSED cycle uses the fast 1.2 s hold (transient class -
+      # routes 36/41 proved the vendor re-arms in 60-80 ms and a one-frame
+      # glitch must not cost 4 s); once the saga has survived a full cycle,
+      # the EPS is in its self-heal band, so hold BYDRefusedGapMs instead of
+      # retrying into the wound. refused_gap_frames lets the DECAY loop below
+      # tick the escalated hold instead of the fixed retry hold. The 9 s
+      # engage-wait trigger is a different class (never a refused session) -
+      # it stands down without arming the escalation.
+      if self.refused_gap_counts and self.c0_prep_frames >= CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES and \
+         self.refused_cycles >= 1:
+        self.c0_hold_frames = self.refused_gap_counts
+        self.refused_gap_frames = self.refused_gap_counts
+      else:
+        self.c0_hold_frames = CarControllerParams.STEER_C0_RETRY_HOLD_FRAMES
+      if self.c0_prep_frames >= CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES:
+        self.refused_cycles += 1
       self.c0_frames = 0
       self.c0_prep_frames = 0
     if CS.cruise_activated:
+      # session accepted - the refusal saga is over, back to the fast cycle
       self.c0_hold_frames = 0
+      self.refused_cycles = 0
+      self.refused_gap_frames = 0
+    elif not CC.latActive and not CS.out.steerFaultTemporary:
+      # driver-side exit (cancel / brake-latch / MADS pause): the next
+      # engage is a NEW session request and must start at the fast cycle
+      # again, not at an escalated 4 s gap. A fault-driven latActive drop
+      # (the C4 watchdog's steerFaultTemporary -> controlsd.py:133) is NOT
+      # such an exit - the refusal saga is still in progress there, so the
+      # escalation carries across it and the re-arm after the fault clears
+      # lands past the EPS self-heal band instead of inside it.
+      self.refused_cycles = 0
+    elif self.refused_gap_frames > 0:
+      # escalated hold ticks here (carstate's EPS frames ≈ our 50 Hz cadence)
+      self.refused_gap_frames -= 1
+      self.c0_hold_frames = max(self.refused_gap_frames, 0)
     elif self.c0_hold_frames > 0:
       self.c0_hold_frames -= 1
 

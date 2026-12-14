@@ -121,6 +121,29 @@ class CarControllerParams:
   # a different state: cycle it after 1.2 s (ramp 80 ms + hold 1.2 s + burst
   # ~= 2.4 s worst-case dead time, vs the observed 9-14 s).
   STEER_C0_REFUSE_WAIT_FRAMES = 60   # 50 Hz: 1.2 s of Active=1 + c=0 + LKAS_Prepared -> forced reset cycle
+  # C3 escalation (docs/refusal-storm-fix-2026-12-14.md, revised design):
+  # the 12-13 logs show the EPS's own mid-drive refusal self-heals in a
+  # tight 3.5-4.2 s band (route 1e, five samples, no brake input) — the
+  # refusal IS the EPS's physiological reset, and a retry that lands INSIDE
+  # that window just gets refused again (the old 1.2 s fast cycle retried
+  # into the wound: storms ran 8-21 s, 4-22 failed rounds). New geometry,
+  # param-gated (BYDRefusedGapMs, ms; 0=off=present behavior until the
+  # replay/road A/B passes — No-Go discipline): the FIRST refusal cycle
+  # keeps the fast 1.2 s retry (the vendor's own dropout re-burst recovered
+  # in 60-80 ms — transients must stay snappy), but a refusal that survives
+  # one full cycle escalates every later gap to BYDRefusedGapMs (gray value
+  # 4000 ≈ one EPS self-heal period), so round 2's burst lands on a healed
+  # EPS. The budget/exit half of the original C4 was folded into the
+  # stuck-prepared watchdog (STEER_STUCK_PREP_FRAMES below + the C4
+  # err2-lead / curve fast paths in carstate.py) — one honest timer, not two.
+  STEER_C0_REFUSE_ESCALATED_HOLD_FRAMES = 200  # 50 Hz: 4.0 s, the measured EPS self-heal period (param ceiling reference)
+  # C4 curve bypass (carstate StuckPreparedWatchdog): "real curve" = yaw-rate
+  # derived curvature past this (1/m; 0.0015 ~= R < 667 m, highway gentle
+  # curves run > 1000 m radius) at above STEER_CURVE_EXIT_VMIN (below it the
+  # yaw/v ratio is noise-dominated). Same geometry as navd's curvature
+  # classification (route_curvature.py uses 1/R thresholds).
+  STEER_CURVE_EXIT_K = 0.0015        # 1/m curvature to count as "in a curve"
+  STEER_CURVE_EXIT_VMIN = 5.0        # m/s minimum speed for the yaw/v curvature to mean anything
   # Stuck-prepared driver alert (2026-12-13 14:14, route 0000001b seg11):
   # the guard-B reset cycle ran EXACTLY as designed against the stuck EPS
   # (1.2 s detect -> 80 ms ramp -> ~0.9 s Active=0 silence -> fresh burst,
