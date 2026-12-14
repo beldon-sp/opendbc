@@ -85,6 +85,19 @@ class CarControllerParams:
   # never produced.
   STEER_YIELD_OPPOSING_TORQUE = 140  # yield output when |drv| past this AND demand opposes drv
   STEER_YIELD_DRV_RELEASE = 90       # hysteresis exit: below this, or demand swings same-direction
+  # Driver-present demand slew clamp (docs/refusal-storm-fix-2026-12-14.md C2).
+  # All five mid-drive storms (route 1e, 12-13) dropped the session at the
+  # instant our demand took a large step WHILE the driver's hands were at
+  # 120-250 counts - the EPS answered SteerErrorCode=2 ~0.1 s before the
+  # act 1->0 fall (and the vendor UI text for BYDForceLowTorqueFactor admits
+  # "torque request too aggressive -> LKAS fault"). When |drv| passes the
+  # present threshold, the commanded request may move at most
+  # STEER_DRIVER_PRESENT_SLEW_MAX counts per 50 Hz command frame - half the
+  # vendor firmware's own 16/frame cap, so a clean follow stays untouched
+  # while a -200->+200 reversal needs ~1.3 s instead of ~0.15 s. The
+  # BYDDriverPresentSlewLimit param scales the window live; 0 disables.
+  STEER_DRIVER_PRESENT_TORQUE = 100  # counts of raw SteerDriverTorque = "hands on"
+  STEER_DRIVER_PRESENT_SLEW_MAX = 8  # counts/command-frame ceiling while driver-present (400 counts/s)
   STEER_C0_WAIT_FRAMES = 450         # 50 Hz: 9 s at Active=1 with c=0 -> stand down. Vendor wait max
   # 2.86 s (7--12e), our OBSERVED legit waits run to 4.1 s clean / 7.7 s next to an ACC bounce
   # (v2 road test) - 9 s stays clear of every healthy wait while capping the 1f-class stream

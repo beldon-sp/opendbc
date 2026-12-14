@@ -47,6 +47,25 @@ class CarController(CarControllerBase):
     self.echo_frames = 0      # C: request-vs-Echo divergence streak (root cause 18)
     self.echo_hold_frames = 0  # C: re-arm hold after an echo stand-down
     self.demand_hist = []     # C: recent demand window - echo divergence is judged against it
+    # C2 driver-present demand slew clamp (docs/refusal-storm-fix-2026-12-14.md):
+    # BYDDriverPresentSlewLimit param = counts/s ceiling while |drv| passes the
+    # present threshold (0 = off, gray-roll value 400 = 8 counts/frame). Read
+    # once at init like BydBlinkerStalkSwap - restart to pick up changes.
+    self.driver_slew_counts = 0
+    try:
+      with open('/data/params/BYDDriverPresentSlewLimit') as f:
+        _slew = int(f.read().strip())
+    except Exception:
+      try:
+        from openpilot.common.params import Params
+        _v = Params().get('BYDDriverPresentSlewLimit', block=False)
+        _slew = int(_v) if _v is not None else 0
+      except Exception:
+        _slew = 0
+    if _slew > 0:
+      # 50 Hz command rate; keep >= 1 count so a nonzero param is never a no-op,
+      # never looser than the vendor step (16/frame)
+      self.driver_slew_counts = max(1, min(16, round(_slew / 50)))
 
     # longitudinal output state: the accel value actually last broadcast on
     # 0x32E (m/s^2, OP units) - the reference the slew limiter ramps from so
@@ -278,6 +297,17 @@ class CarController(CarControllerBase):
           self.silence_counter = 0
       if allow:
         new_torque = demand
+        # C2 (docs/refusal-storm-fix-2026-12-14.md): while the driver has
+        # hands on (|drv| past the present threshold), cap the commanded step
+        # against what we last sent. All five 12-13 mid-drive storms dropped
+        # the session at the instant of a large demand step co-incident with a
+        # 120-250 hand; the vendor firmware's own 16/frame cap says past that
+        # the EPS starts faulting (BYDForceLowTorqueFactor UI text: aggressive
+        # torque -> LKAS fault). Clamped here, on the OUTPUT, not on demand -
+        # guard A's sign logic must keep seeing the raw loop demand.
+        if self.driver_slew_counts and abs(drv) > CarControllerParams.STEER_DRIVER_PRESENT_TORQUE:
+          step = self.driver_slew_counts
+          new_torque = max(self.apply_torque_last - step, min(self.apply_torque_last + step, demand))
       else:
         # stand-down: ramp the request to zero (vendor exit ramps 52->0 over
         # ~80 ms), keep Active=1 until it lands, then disarm. If OP is still
