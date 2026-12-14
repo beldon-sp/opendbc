@@ -1,5 +1,6 @@
 from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs
+from opendbc.car.carlog import carlog
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.byd.radar_gap import (GAP_Y_FRESH_S, GAP_Y_PAIR_GATE_M,
@@ -153,6 +154,10 @@ class CarState(CarStateBase):
     self.stuck_watchdog = StuckPreparedWatchdog(CarControllerParams.STEER_STUCK_PREP_FRAMES)
     self.setpoint_classifier = CruiseSetpointClassifier()
     self.steer_error = 0
+    # C1 refusal attribution (docs/refusal-storm-fix-2026-12-14.md): err=2
+    # hold window (card-loop ticks) + previous CruiseActivated for onset edges
+    self.err2_hold_ticks = 0
+    self.prev_cruise_activated = False
     self.res_btn_pressed = False
     self.counter_pcm_buttons = 0
     # Stalk-blinker side mapping override (see update): 1 = exchange the
@@ -233,6 +238,18 @@ class CarState(CarStateBase):
     # the vendor obeys the EPS state bits.
     self.steer_error = int(cp.vl["ACC_EPS_STATE"]["SteerErrorCode"])
     self.eps_state_msg = cp.vl["ACC_EPS_STATE"]
+
+    # Refusal attribution (docs/refusal-storm-fix-2026-12-14.md C1): mid-storm
+    # session drops are led by SteerErrorCode=2, but the err bit only lives
+    # ~0.1 s (1-2 frames at 50 Hz) - a same-frame read misses it (12-13 rlogs:
+    # 89 err=2 frames, 100% within 0.6 s BEFORE the act 1->0 drop, only 2
+    # co-incident). Hold err=2 for 0.5 s of card-loop frames so the onset
+    # classifier sees the EPS-kicked signature; the act 1->0 logging itself
+    # happens at the end of update() (needs brakePressed).
+    if self.steer_error == 2:
+      self.err2_hold_ticks = int(0.5 * 100)
+    elif self.err2_hold_ticks > 0:
+      self.err2_hold_ticks -= 1
 
     # stock camera's ACC_MPC_STATE (bus 2); the controller echoes this frame
     # onto bus 0 with the LKAS torque overridden. Echoing the camera's SETME_*
@@ -485,6 +502,18 @@ class CarState(CarStateBase):
       self.lkas_prepared, self.cruise_activated,
       int(cp.vl["ACC_EPS_STATE"]["MainTorque"]), ret.brakePressed,
       int(cp.vl["ACC_EPS_STATE"]["Counter"]))
+
+    # Refusal onset attribution (C1, see the err2 hold above): a genuine
+    # mid-session EPS kick = act 1->0 while the driver still has ACC main on
+    # (raw, not the debounced acc_main - a stalk-off release is not a refusal)
+    # and the driver is not braking. Log once per edge with the err2-lead
+    # classification so post-drive grep separates "EPS kicked us (err=2 led)"
+    # from silent refusals (boot-engage class) without new cereal fields.
+    if self.prev_cruise_activated and not self.cruise_activated and raw_main and not ret.brakePressed:
+      carlog.warning(f"BYD EPS refusal onset: boot={self.boot_frames} err2_lead={self.err2_hold_ticks > 0} "
+                     f"mt={int(cp.vl['ACC_EPS_STATE']['MainTorque'])} drv={int(ret.steeringTorque)} "
+                     f"v={ret.vEgo * 3.6:.0f}")
+    self.prev_cruise_activated = self.cruise_activated
 
     return ret, ret_sp
 
