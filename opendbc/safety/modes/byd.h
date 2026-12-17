@@ -1,4 +1,5 @@
-#pragma once
+#ifndef SAFETY_MODES_BYD_H
+#define SAFETY_MODES_BYD_H
 
 #include "opendbc/safety/declarations.h"
 
@@ -42,7 +43,6 @@
 #define BYD_PARAM_LONGITUDINAL 2
 #define BYD_PARAM_RELAY_ONLY 4
 
-static bool byd_brake_pedal_pressed = false;
 
 // ACC main fall hold (0x32D frames). The camera drops the main posture for
 // ~2 s with no button event (route 11 t=156.4, route 12 t=200.3); hold
@@ -53,7 +53,6 @@ static bool byd_brake_pedal_pressed = false;
 // opposite window (OP still sending, panda already refusing) would punch
 // holes into the 0x316/0x32E streams.
 #define BYD_ACC_MAIN_FALL_HOLD 60U
-static unsigned int byd_acc_main_hold = 0U;  // 0x32D frames since main dropped
 
 static void byd_rx_hook(const CANPacket_t *msg) {
 
@@ -61,7 +60,7 @@ static void byd_rx_hook(const CANPacket_t *msg) {
     // EPS: measured steering angle, factor 0.1 deg, little endian
     if (msg->addr == 0x11FU) {
       int angle_meas_new = to_signed((GET_BYTES_LE(msg, 0, 2) & 0xFFFFU), 16);
-      update_sample(&angle_meas, angle_meas_new);
+      update_sample(&safety.angle_meas, angle_meas_new);
     }
 
     // WHEEL_SPEED: 0x122 reads all zeros on Song Plus DM-i (verified on real
@@ -71,7 +70,7 @@ static void byd_rx_hook(const CANPacket_t *msg) {
     if (msg->addr == 0x122U) {
       uint16_t left_rear = ((msg->data[5] << 8) | msg->data[4]);
       uint16_t right_rear = ((msg->data[7] << 8) | msg->data[6]);
-      vehicle_moving = (left_rear | right_rear) != 0U;
+      safety.vehicle_moving = (left_rear | right_rear) != 0U;
       UPDATE_VEHICLE_SPEED(((left_rear + right_rear) / 2.0) * 0.1 / 3.6);
     }
 
@@ -79,28 +78,28 @@ static void byd_rx_hook(const CANPacket_t *msg) {
     // (bus 0). Overrides the all-zero 0x122 reading on the real car.
     if (msg->addr == 0x1F0U) {
       uint16_t esp_speed_kph = msg->data[4];
-      vehicle_moving = esp_speed_kph != 0U;
+      safety.vehicle_moving = esp_speed_kph != 0U;
       UPDATE_VEHICLE_SPEED(esp_speed_kph / 3.6);
     }
 
     // PEDAL: analog gas and brake pedal, factor 0.01 (percent)
     if (msg->addr == 0x342U) {
-      gas_pressed = msg->data[0] > 1U;
-      byd_brake_pedal_pressed = msg->data[1] > 1U;
+      safety.gas_pressed = msg->data[0] > 1U;
+      safety.byd_brake_pedal_pressed = msg->data[1] > 1U;
     }
 
     // DRIVE_STATE: brake switch
     if (msg->addr == 0x242U) {
-      brake_pressed = GET_BIT(msg, 37U) || byd_brake_pedal_pressed;
+      safety.brake_pressed = GET_BIT(msg, 37U) || safety.byd_brake_pedal_pressed;
     }
 
     // ACC_EPS_STATE: EPS feedback to the ADAS domain
     if (msg->addr == 0x318U) {
       int torque_driver_new = to_signed((((msg->data[4] & 0xFU) << 8) | msg->data[3]), 12);  // SteerDriverTorque 24|12
-      update_sample(&torque_driver, torque_driver_new);
+      update_sample(&safety.torque_driver, torque_driver_new);
 
       int torque_meas_new = to_signed((((msg->data[2] & 0xFU) << 8) | msg->data[1]), 12);  // MainTorque 8|12
-      update_sample(&torque_meas, torque_meas_new);
+      update_sample(&safety.torque_meas, torque_meas_new);
     }
   }
 
@@ -125,16 +124,17 @@ static void byd_rx_hook(const CANPacket_t *msg) {
     bool acc_on1 = GET_BIT(msg, 22U);
     bool raw_main = acc_on1 || (acc_state == 1U) || (acc_state == 2U) || (acc_state == 3U) || (acc_state == 5U);
     if (raw_main) {
-      byd_acc_main_hold = 0U;
+      safety.byd_acc_main_hold = 0U;
     } else {
-      byd_acc_main_hold += 1U;
+      safety.byd_acc_main_hold += 1U;
     }
-    acc_main_on = raw_main || (byd_acc_main_hold < BYD_ACC_MAIN_FALL_HOLD);
-    pcm_cruise_check(acc_main_on);
+    safety.acc_main_on = raw_main || (safety.byd_acc_main_hold < BYD_ACC_MAIN_FALL_HOLD);
+    pcm_cruise_check(safety.acc_main_on);
   }
 
-  // Pedal state is OBSERVED here but BYD deliberately does not call
-  // generic_rx_checks(): neither pedal may drop controls_allowed. OP's
+  // Pedal state is OBSERVED here. generic_rx_checks() runs for every mode, but
+  // BYD opts out of its brake/regen disengage via disable_pedal_disengage (set in
+  // byd_init), so neither pedal drops safety.controls_allowed. OP's
   // cruiseState.enabled is the ACC main latch (carstate), which a pedal press
   // does not toggle - a panda-side disengage here would have no rising edge
   // to recover from until the driver cycles ACC, killing both axes. Driver
@@ -143,8 +143,6 @@ static void byd_rx_hook(const CANPacket_t *msg) {
   // longitudinal state machine on the OP side, and the controller gates
   // ACC_CMD TX on the live radar session. We keep the *_prev mirrors
   // consistent so pandaState and the test harness see coherent pedal edges.
-  gas_pressed_prev = gas_pressed;
-  brake_pressed_prev = brake_pressed;
 }
 
 static bool byd_button_checks(const CANPacket_t *msg) {
@@ -156,7 +154,7 @@ static bool byd_button_checks(const CANPacket_t *msg) {
     uint8_t updown_cmd = ((msg->data[0] >> 3) & 0x3U);
     bool other_btns = GET_BIT(msg, 6U) || GET_BIT(msg, 8U) || GET_BIT(msg, 15U) || GET_BIT(msg, 16U);
 
-    if (other_btns || vehicle_moving || (updown_cmd != 0U && updown_cmd != 3U)) {
+    if (other_btns || safety.vehicle_moving || (updown_cmd != 0U && updown_cmd != 3U)) {
       violation = true;
     }
   }
@@ -170,11 +168,11 @@ static bool byd_tx_hook(const CANPacket_t *msg) {
   // RELAY_ONLY: every host frame is rejected. The caller counts the reject
   // into safetyTxBlocked - the tripwire for stray senders in a passive BYD
   // state (mirrors the flashed fw_base tree).
-  if (GET_FLAG(current_safety_param, BYD_PARAM_RELAY_ONLY)) {
+  if (GET_FLAG(safety_setup.current_safety_param, BYD_PARAM_RELAY_ONLY)) {
     return false;
   }
 
-  if (GET_FLAG(current_safety_param, BYD_PARAM_ANGLE_STEERING)) {
+  if (GET_FLAG(safety_setup.current_safety_param, BYD_PARAM_ANGLE_STEERING)) {
     const AngleSteeringLimits BYD_STEERING_LIMITS = {
       .max_angle = 900,               // 90 deg, DiPilot faults above this
       .angle_deg_to_can = 10,
@@ -195,7 +193,7 @@ static bool byd_tx_hook(const CANPacket_t *msg) {
       bool steer_req = GET_BIT(msg, 21U);
 
       // no steering control allowed when openpilot is not engaged
-      if (steer_req && !controls_allowed) {
+      if (steer_req && !safety.controls_allowed) {
         violation = true;
       }
 
@@ -236,7 +234,7 @@ static bool byd_tx_hook(const CANPacket_t *msg) {
       // short-circuited for BYD (aol_allowed bypass, Plan A) the lateral
       // permission never comes from MADS, so BYD enforces the engaged gate
       // itself here instead of relying on it.
-      if (!controls_allowed && (lka_active || (desired_torque != 0))) {
+      if (!safety.controls_allowed && (lka_active || (desired_torque != 0))) {
         violation = true;
       }
 
@@ -258,14 +256,14 @@ static bool byd_tx_hook(const CANPacket_t *msg) {
   //     engaged radar cannot inject accel while OP is off.
   //   - AccControlActive=0: relay/standby frame - accel within raw limits.
   //   - raw 100 (0.0 m/s2, the inactive value) is always allowed.
-  if (GET_FLAG(current_safety_param, BYD_PARAM_LONGITUDINAL) && (msg->addr == 0x32EU)) {
+  if (GET_FLAG(safety_setup.current_safety_param, BYD_PARAM_LONGITUDINAL) && (msg->addr == 0x32EU)) {
     // AccelCmd 0|8 (0.05, -5): raw [20, 140] = [-4.0, 2.0] m/s2, raw 100 = 0.0
     int desired_accel_raw = (int)msg->data[0] - 100;
     bool acc_control_active = GET_BIT(msg, 44U);
 
     bool violation = false;
     if (acc_control_active) {
-      violation |= !controls_allowed;
+      violation |= !safety.controls_allowed;
     }
     // same semantics as helpers.h's safety_max_limit_check(val, 40, -80)
     violation |= (desired_accel_raw > 40) || (desired_accel_raw < -80);
@@ -308,7 +306,7 @@ static bool byd_fwd_hook(int bus_num, int addr) {
   // blocks below only exist because OP re-broadcasts those addresses; with
   // host TX rejected there is a single sender per frame and blocking it
   // would starve the stock LKAS path instead.
-  if (GET_FLAG(current_safety_param, BYD_PARAM_RELAY_ONLY)) {
+  if (GET_FLAG(safety_setup.current_safety_param, BYD_PARAM_RELAY_ONLY)) {
     return false;
   }
 
@@ -320,7 +318,7 @@ static bool byd_fwd_hook(int bus_num, int addr) {
   // OP's on bus 0). Bus-2 RX is unaffected, so cruiseState/pcm_cruise_check
   // keep seeing the radar's frames. Toggling the param (no LONG flag) puts
   // the relay back to stock-ACC pass-through with no reflash.
-  if (GET_FLAG(current_safety_param, BYD_PARAM_LONGITUDINAL)) {
+  if (GET_FLAG(safety_setup.current_safety_param, BYD_PARAM_LONGITUDINAL)) {
     block_msg |= (addr == 0x32DU) || (addr == 0x32EU) || (addr == 0x32FU);
   }
 
@@ -416,3 +414,5 @@ const safety_hooks byd_hooks = {
   .tx = byd_tx_hook,
   .fwd = byd_fwd_hook,
 };
+
+#endif  // SAFETY_MODES_BYD_H

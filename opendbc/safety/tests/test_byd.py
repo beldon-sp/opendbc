@@ -218,7 +218,8 @@ class TestBydSafetyTorque(BydTorqueTestBase, common.CarSafetyTest, common.Driver
   # detection cannot be enabled - it would false-trigger and block all control.
   RELAY_MALFUNCTION_ADDRS = {}
 
-  GAS_PRESSED_THRESHOLD = 1  # factor 0.01 percent
+  # on = raw 2, matching byd.h's byte check (data[0] > 1U)
+  GAS_PRESSED_THRESHOLD = 0.01
 
   # torque control limits (matches BYD_TORQUE_STEERING_LIMITS in byd.h)
   MAX_RATE_UP = 18
@@ -282,7 +283,8 @@ class TestBydSafetyAngle(BydButtonTestBase, common.CarSafetyTest, common.AngleSt
   TX_MSGS = [[0x1E2, 0], [0x3B0, 0]]  # STEERING_MODULE_ADAS, PCM_BUTTONS
   RELAY_MALFUNCTION_ADDRS = {}
 
-  GAS_PRESSED_THRESHOLD = 1
+  # on = raw 2, matching byd.h's byte check (data[0] > 1U)
+  GAS_PRESSED_THRESHOLD = 0.01
 
   # Angle control limits
   STEER_ANGLE_MAX = 90  # deg, DiPilot faults above this
@@ -340,7 +342,8 @@ class TestBydSafetyLong(BydTorqueTestBase, common.CarSafetyTest, common.DriverTo
                            2: [0x1E2, 0x316, 0x32D, 0x32E, 0x32F]}
   RELAY_MALFUNCTION_ADDRS = {}
 
-  GAS_PRESSED_THRESHOLD = 1
+  # on = raw 2, matching byd.h's byte check (data[0] > 1U)
+  GAS_PRESSED_THRESHOLD = 0.01
 
   MAX_RATE_UP = 18
   MAX_RATE_DOWN = 18
@@ -441,7 +444,8 @@ class TestBydSafetyRelay(common.CarSafetyTest):
   TX_MSGS = []                      # no host TX allowed, period
   FWD_BLACKLISTED_ADDRS = {}        # the 0x316/0x1E2 blocks are lifted
   RELAY_MALFUNCTION_ADDRS = {}
-  GAS_PRESSED_THRESHOLD = 1
+  # on = raw 2, matching byd.h's byte check (data[0] > 1U)
+  GAS_PRESSED_THRESHOLD = 0.01
 
   def _speed_msg(self, speed):
     values = {"WHEELSPEED_BL": speed * 3.6, "WHEELSPEED_BR": speed * 3.6}
