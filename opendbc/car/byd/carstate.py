@@ -2,7 +2,7 @@ from opendbc.can import CANDefine, CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.carlog import carlog
 from opendbc.car.common.conversions import Conversions as CV
-from opendbc.car.interfaces import CarStateBase
+from opendbc.car.interfaces import CarStateBase, GearShifter
 from opendbc.car.byd.radar_gap import (GAP_Y_FRESH_S, GAP_Y_PAIR_GATE_M,
                                        PRESENCE_VISIBLE, RadarGapMonitor)
 from opendbc.car.byd.radar_multitarget import (SLOT_Y_ADDRS, Y_BAND_MAX_M, Y_BAND_MIN_M,
@@ -237,6 +237,12 @@ class CarState(CarStateBase):
     self.cancel_btn_prev = False
     self.cancel_btn_pressed = False
     self.cancel_suppressed = False
+    # reverse is an exit too (2026-12-20 drive: R->D left the latch armed through
+    # the reverse window -> cruiseMismatch, and the ACC domain latched
+    # AccState=7 / Notify=ACC_ERROR minutes after). Clearing the arm on the
+    # not-R -> R edge reuses the CANCEL exit path: same suppression, so a fresh
+    # SET/RES edge or a main off->on cycle is required to re-arm after D again.
+    self.was_reverse = False
     # stock camera's ACC_MPC_STATE (bus 2); echoed back on bus 0 by the
     # controller so the spoofed LKAS request keeps the camera's SETME_* fields
     self.cam_lkas = {}
@@ -464,7 +470,14 @@ class CarState(CarStateBase):
     # frame's `or stock_acc_on` would eat the exit and re-engage OP. The
     # suppression lifts on a fresh SET/RES edge or a main off->on cycle
     # ("开 acc 就能控横向" - the observation the user wants to keep).
-    if self.cancel_btn_pressed and not self.cancel_btn_prev:
+    # Reverse gear takes the identical exit: shifting to R is a deliberate
+    # hand-back; holding the arm through the reverse window only produces a
+    # cruiseMismatch (SD disabled, PCM enabled) and leaves the session armed
+    # for a stale resume the moment D is selected again (2026-12-20 drive).
+    is_reverse = ret.gearShifter == GearShifter.reverse
+    reverse_edge = is_reverse and not self.was_reverse
+    self.was_reverse = is_reverse
+    if reverse_edge or (self.cancel_btn_pressed and not self.cancel_btn_prev):
       self.ever_engaged = False
       self.cancel_suppressed = True
     if acc_main:
