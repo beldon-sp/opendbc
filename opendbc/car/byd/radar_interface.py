@@ -24,12 +24,13 @@ docs/byd-radar-slot67-2026-10-18.md):
      any invalid frame resets the diff history so vRel never spans a gap.
 
   3. 0x32D ACC_HUD_ADAS on bus 2 - the stock radar's fused single-lead
-     summary (HasLead + LeadingDistance gap bars). Used only when neither
-     source above produced a point. The bars are TIME-GAP bands (tau
-     {0.71,1.02,1.4} s at u=0.25), so RADAR_HUD_BARS_TO_M is shape-true at
-     one speed only; the point is published with measured=False so this
-     fork's radard never consumes it (see _update_hud) - position-only
-     fallback, matching the source project's intent (docs/byd-radar-010x.md ⑩).
+     summary (HasLead + LeadingDistance gap bars). The fallback tier built on
+     it was DISABLED entirely 2026-12-20 (route 00000035: the TIME-GAP bar
+     guess rode real b7 outages of 1-3 s into radarState.leadOne - 77 jumps
+     >8 m in one drive - via the _finite() NaN->0 coercion in this fork's
+     radard). The parser stays alive only as the can_valid heartbeat and the
+     acc_main_on mirror source in carstate/carcontroller; it publishes no
+     points (docs/byd-radar-010x.md ⑩ superseded).
 
   4. bus1 67ms multi-target slot table (blocks B/C/D, radar_multitarget.py) -
      the ARS410-class multi-target broadcast (distance PINNED 1/32 m; lateral
@@ -65,7 +66,7 @@ from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.byd.radar_multitarget import MultitargetDecoder, TRACK_ID_BASE as SLOT_TRACK_ID_BASE
-from opendbc.car.byd.values import DBC, RADAR_DIST_SCALE_DEFAULT, RADAR_HUD_BARS_TO_M
+from opendbc.car.byd.values import DBC, RADAR_DIST_SCALE_DEFAULT
 from opendbc.car.interfaces import RadarInterfaceBase
 
 ACC_HUD_ADAS_MSG = 813  # 0x32D, bus 2
@@ -101,21 +102,17 @@ B7_LO = 1
 B7_HI = 245          # >=246 is the loss-edge band, not a trustworthy gap
 VREL_DIFF_FRAMES = 10  # 0.4 s @ 25 Hz: steady noise ~0, delay 0.24 s
 
-# HUD-bar fallback warmup (2026-12-20 ghost-lead fix): the bar table is
-# TIME-GAP quantization - seven discrete meters values {6,13,22,35,50,70,90}.
-# b7/presence blips (the gate flaps for single frames every few seconds, and
-# 0x10A Presence leaves 7 momentarily) used to swap the precise b7 lead for
-# the nearest bar and back: 2026-12-20 route 00000033 recorded the
-# 35.0 -> 22 -> 13 -> 35 sawtooth on trackId 1 - a 13-22 m teleport at every
-# blip that radard's association matcher fused into a phantom lead (the
-# ghost-braking complaint). Require the fused chain (b7 AND tang slots) to
-# be absent for ~1.0 s before the fallback may publish: short blips now
-# produce NO point at all (radard ages the KF out and its vision fallback
-# covers a 1 s radar gap safely), and only sustained b7 loss - the case the
-# fallback was designed for - still gets the bar guess. During the warmup
-# window pts[HUD_TRACK_ID] is popped so a stale point never carries across
-# a gap (the b7 writer leaves it in place when it returns False).
-HUD_FALLBACK_WARMUP_FRAMES = 25  # update() runs at the ~25 Hz watch cadence
+# HUD-bar fallback tier: DISABLED entirely 2026-12-20 (route 00000035). The
+# TIME-GAP bar table ({6,13,22,35,50,70,90} m) was published as a position-only
+# NaN-vRel point whenever the fused chain (b7 AND tang slots) went dark. Two
+# defenses failed on this fork: (a) real b7 outages last 1-3 s, so the
+# morning's 1.0 s warmup gate just delayed the poison; (b) carrot/radar_motion
+# coerces NaN vRel through _finite() to 0.0 and associates the point anyway -
+# radarState.leadOne recorded 77 jumps >8 m in one 10-minute drive, several
+# tracing the 13->35->13 bar sequence (the 幽灵点/急刹 complaint). The fused
+# chain is the sole trackId-1 source; absence -> no point, radard ages the KF
+# out and its vision fallback covers the gap like every other openpilot car.
+# RADAR_HUD_BARS_TO_M stays in values.py (tests reference the bar universe).
 
 
 def _create_track_can_parser(CP):
@@ -150,7 +147,6 @@ class RadarInterface(RadarInterfaceBase):
     self.slot_table_level = SLOT_TABLE_DEFAULT
     self._slot_decoder = MultitargetDecoder()
     self._slot_pending: list[dict] = []
-    self._fallback_absent = 0  # consecutive fused-chain-absent frames (HUD warmup)
 
   def _update_tracks(self) -> bool:
     """Refresh points from valid MRR slots. True if any slot is valid."""
@@ -194,9 +190,10 @@ class RadarInterface(RadarInterfaceBase):
     Display level keeps measured=False - the radard snapshot drops
     measured=False wholesale (consume spec: 默认仅显示). Control level (2)
     publishes a point only with a diffable vRel: a NaN vRel coerced through
-    radard's _finite() would read as vLead=vEgo (the _update_hud hazard), so
-    no-history points stay display-only. yRel is PINNED (2026-11-02, trusted
-    band 8-60 m); other unpinned fields (attributes) stay NaN-isolated."""
+    radard's _finite() would read as vLead=vEgo (the hazard that killed the
+    HUD-bar fallback tier), so no-history points stay display-only. yRel is
+    PINNED (2026-11-02, trusted band 8-60 m); other unpinned fields
+    (attributes) stay NaN-isolated."""
     for o in self._slot_pending:
       if not o['valid'] or o['d'] is None:
         continue
@@ -258,31 +255,6 @@ class RadarInterface(RadarInterfaceBase):
       pt.vRel = 0.0  # single fresh frame: closing unknown, start at rest
     return True
 
-  def _update_hud(self) -> None:
-    # carrot port deviation (this change's design.md D2): the source project
-    # guarantees this position-only fallback is never selected by radard via
-    # vRel=NaN + its vel_sane matcher. This fork's radard (carrot/radar_motion)
-    # coerces every NaN through _finite() to 0.0, which would turn the fake
-    # velocity into a vLead=vEgo "moving lead" that CAN associate with a real
-    # stopped visual lead - the one path that could corrupt longitudinal. The
-    # measured flag is the first gate of snapshot_live_radar_points (dropped
-    # wholesale), so measured=False reproduces the original "reference only,
-    # never consumed" intent exactly. vRel stays NaN for the display consumer.
-    vl = self.rcp_hud.vl[ACC_HUD_ADAS_MSG]
-    if vl["HasLead"] and vl["LeadingDistance"] in RADAR_HUD_BARS_TO_M:
-      if HUD_TRACK_ID not in self.pts:
-        self.pts[HUD_TRACK_ID] = structs.RadarData.RadarPoint()
-        self.pts[HUD_TRACK_ID].trackId = HUD_TRACK_ID
-      pt = self.pts[HUD_TRACK_ID]
-      pt.dRel = RADAR_HUD_BARS_TO_M[int(vl["LeadingDistance"])]
-      pt.yRel = 0.0
-      # vRel stays NaN: this fork's radard never associates a NaN-vRel point
-      # with vision (vel_sane gate), reproducing the measured=False
-      # "reference only, never consumed" intent without the deprecated flag
-      pt.vRel = float('nan')
-    else:
-      self.pts.pop(HUD_TRACK_ID, None)
-
   def update(self, can_packets):
     if self.rcp_hud is None:
       return super().update(can_packets)
@@ -310,20 +282,18 @@ class RadarInterface(RadarInterfaceBase):
       return ret
 
     if not self._update_tracks():
+      # no tang slot target: the b7 fused lead is the ONLY trackId-1 source
+      # now - when it is invisible the point is dropped outright. The HUD-bar
+      # fallback tier is DISABLED (2026-12-20, route 00000035): its TIME-GAP
+      # bar guess ({6,13,22,35,50,70,90} m) rode real b7 outages of 1-3 s
+      # into radarState.leadOne (77 jumps >8 m in one drive) via the
+      # _finite() NaN->0 coercion in carrot/radar_motion - the warmup gate
+      # (2026-12-20 AM) only covered sub-1 s blips, and the NaN-vRel
+      # "never associated" defense does not hold on this fork's radard.
+      # radard ages its KF out on the gap and the vision fallback covers it,
+      # exactly like every other openpilot car.
       if not self._update_lead_b7():
-        self._fallback_absent += 1
-        if self._fallback_absent >= HUD_FALLBACK_WARMUP_FRAMES:
-          # sustained fused-chain loss: the bar fallback is the designed
-          # degradation path (display-only, NaN vRel)
-          self._update_hud()
-        else:
-          # warmup window: publish nothing - and pop any stale pts[1] the
-          # b7 writer left behind, so no frozen point carries across the gap
-          self.pts.pop(HUD_TRACK_ID, None)
-      else:
-        self._fallback_absent = 0
-    else:
-      self._fallback_absent = 0
+        self.pts.pop(HUD_TRACK_ID, None)
     self._update_slot_points()
 
     ret.points = list(self.pts.values())
