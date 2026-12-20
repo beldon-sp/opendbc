@@ -282,6 +282,28 @@ class CarControllerParams:
   # within it. 15 frames = 0.3 s of EPS tracking lag.
   STEER_ECHO_DEMAND_LAG_FRAMES = 15
 
+  # Motor-torque follow envelope (docs/highway-yield-in-place-plan-2026-12-20.md
+  # supplement / vendor pyarmor layer §5: clamp(apply, mt±STEER_ERROR_MAX)).
+  # The vendor's OP adaptation layer pins EVERY frame's request inside
+  # +-STEER_MT_ENVELOPE counts of the EPS MainTorque echo, so the request can
+  # never run ahead of what the EPS is actually doing: an EPS "nap" (gradual
+  # throttle-down to zero torque on small highway corrections - 333 measured
+  # windows 2026-12-20, 94% self-healing, driver-hand independent) drags the
+  # envelope down with it instead of opening a >46-count echo divergence,
+  # and the counterfactual replay (136 segments, 324 944 session frames)
+  # showed the Guard C misfire episodes (p50 9.9 s, max 58.6 s) drop to zero
+  # while genuine refusals STILL fire the guard (mt pinned 0 under a real
+  # cornering demand keeps the clamped request past +46 -> guard intact at
+  # W=80; W=46 would silence the detector too - tested, rejected).
+  # Monotone-pessimistic by construction: the clamp only pulls the request
+  # TOWARD the echo, never past it, so it cannot cause over-steering.
+  # Applied only while the session is executing (c=1, non-yield, allow): the
+  # c=0 handshake streams full request with mt=0 by design (vendor 193-flow)
+  # and a yield frame already outputs zero. Widen/disable live via the
+  # BYDMtEnvelope param (counts; 0 = off = pre-envelope behavior), read once
+  # at init like BYDRefusedGapMs.
+  STEER_MT_ENVELOPE = 80
+
   # --- angle path (experimental 482), vendor tables verbatim ---
   ANGLE_RATE_LIMIT_UP = ([5., 10., 15.], [0.5, 2.0, 3.0])
   ANGLE_RATE_LIMIT_DOWN = ([5., 10., 15.], [0.5, 2.0, 3.0])

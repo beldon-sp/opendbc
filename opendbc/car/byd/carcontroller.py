@@ -8,10 +8,10 @@ from opendbc.car.byd.values import USE_ANGLE_STEERING, CarControllerParams
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 
-def _read_int_param(name: str) -> int:
+def _read_int_param(name: str, default: int = 0) -> int:
   """Init-time param read (d_tmp file first, Params() fallback): these knobs
   are read ONCE at CarController init like BydBlinkerStalkSwap - restart to
-  pick up changes. Missing/unparsable = 0 (feature off, current behavior)."""
+  pick up changes. Missing/unparsable = default (feature's own safe value)."""
   try:
     with open(f'/data/params/{name}') as f:
       return int(f.read().strip())
@@ -19,9 +19,9 @@ def _read_int_param(name: str) -> int:
     try:
       from openpilot.common.params import Params
       v = Params().get(name, block=False)
-      return int(v) if v is not None else 0
+      return int(v) if v is not None else default
     except Exception:
-      return 0
+      return default
 
 
 # Accel command slew limit (m/s^3), applied at the 50 Hz ACC_CMD rate. The
@@ -127,6 +127,18 @@ class CarController(CarControllerBase):
                                         round(_gap_ms / 20)))
     self.refused_cycles = 0        # reset-cycle count in the current refusal saga
     self.refused_gap_frames = 0    # frames of escalated hold in the current gap
+
+    # Motor-torque follow envelope (values.STEER_MT_ENVELOPE): the vendor
+    # pyarmor layer's per-frame clamp(apply, mt±W). Default 80 - the replay
+    # sweep showed the Guard C misfire cost is flat from W=46 to 200 (7.5-8.9%
+    # of session frames clipped, open-loop pessimistic) while W=46 also
+    # silences the true-refusal detector and W=80 keeps it. BYDMtEnvelope
+    # overrides live (restart to apply); 0 = off = pre-envelope behavior.
+    # Negative/clamped below to never be tighter than the echo-guard threshold
+    # (a W <= STEER_ERROR_MAX would make guard C unreachable by construction).
+    self.mt_envelope = _read_int_param('BYDMtEnvelope', CarControllerParams.STEER_MT_ENVELOPE)
+    if self.mt_envelope < 0:
+      self.mt_envelope = 0
 
     # panda TX-gate mirror state (see ACC_MAIN_FALL_MIRROR_S above)
     self.acc_main_hold = 0               # card-loop frames of main-posture absence
@@ -552,6 +564,17 @@ class CarController(CarControllerBase):
         if self.retry_burst == 0:
           self.lkas_active = True
       new_torque = 0
+
+    # mt-follow envelope (values.STEER_MT_ENVELOPE): clip the request into
+    # +-W of the EPS MainTorque echo BEFORE the driver-limit stage, matching
+    # the vendor chain order (delta -> mt-envelope -> absolute). Gated to the
+    # executing session only: c=0 handshake (vendor streams +-193 at mt=0
+    # clean for 2.9 s) and yield frames (already zero) must not be clipped;
+    # the not-allow path outputs 0 anyway. Monotone toward the echo, sign
+    # preserving (the band is symmetric around mt).
+    if self.mt_envelope and allow and self.lkas_active and CS.cruise_activated and self.yield_frames == 0:
+      mt = int(CS.out.steeringTorqueEps)
+      new_torque = max(mt - self.mt_envelope, min(mt + self.mt_envelope, new_torque))
 
     self.apply_torque_last = apply_driver_steer_torque_limits(
       new_torque, self.apply_torque_last, drv, CarControllerParams)
