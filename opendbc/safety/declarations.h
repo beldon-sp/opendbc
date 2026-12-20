@@ -354,6 +354,12 @@ typedef struct {
 
   bool byd_brake_pedal_pressed;
   uint32_t byd_acc_main_hold;  // 0x32D frames since ACC main dropped (fall hold)
+  // ACC trio group liveness (vendor fw parity, see modes/byd.h): last µs each
+  // bus-2 ACC-domain member (0=0x32D, 1=0x32E, 2=0x32F) was seen. The vendor
+  // build treats the three as one group and voids the group bookkeeping unless
+  // all slots are fresh; byd_tx_hook mirrors that for the AccControlActive
+  // claim. 0 = never seen.
+  uint32_t byd_acc_seen_ts[3];
 
   bool volkswagen_set_button_prev;
   bool volkswagen_resume_button_prev;

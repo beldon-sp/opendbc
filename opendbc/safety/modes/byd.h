@@ -54,6 +54,14 @@
 // holes into the 0x316/0x32E streams.
 #define BYD_ACC_MAIN_FALL_HOLD 60U
 
+// ACC trio group window (vendor fw parity, panda_fw/byd_safety_recovered.c
+// §8.3): the stock ACC domain's bus-2 frames 0x32D/0x32E/0x32F are ONE group -
+// the vendor build records the trio's liveness slots together and voids the
+// group bookkeeping (slot +0x168) unless all three are present. 1 s is the
+// same conservative window the generic lag check uses; at the real 50 Hz rate
+// it only trips on a genuinely frozen/dead domain, never on a CAN blip.
+#define BYD_ACC_GROUP_TIMEOUT_US 1000000U
+
 static void byd_rx_hook(const CANPacket_t *msg) {
 
   if (msg->bus == 0U) {
@@ -100,6 +108,24 @@ static void byd_rx_hook(const CANPacket_t *msg) {
 
       int torque_meas_new = to_signed((((msg->data[2] & 0xFU) << 8) | msg->data[1]), 12);  // MainTorque 8|12
       update_sample(&safety.torque_meas, torque_meas_new);
+    }
+  }
+
+  // ACC trio group liveness (vendor fw parity, BYD_PARAM_LONGITUDINAL only):
+  // record every bus-2 sighting of 0x32D/0x32E/0x32F in its slot. Only the
+  // bus-2 SOURCE counts - OP's own bus-0 echoes deliberately do not, or a
+  // frozen camera/radar domain would be kept "alive" by our re-broadcast of
+  // its last frame (exactly the stale-echo hazard the vendor group check
+  // exists to catch, byd_safety_recovered.c §8.3).
+  if (GET_FLAG(safety_setup.current_safety_param, BYD_PARAM_LONGITUDINAL) && (msg->bus == 2U)) {
+    // +1 encoding: slot 0 is the "never seen" sentinel and safety_ts is 0 at
+    // boot / in the test harness until the timer moves.
+    if (msg->addr == 0x32DU) {
+      safety.byd_acc_seen_ts[0] = safety_ts + 1U;
+    } else if (msg->addr == 0x32EU) {
+      safety.byd_acc_seen_ts[1] = safety_ts + 1U;
+    } else if (msg->addr == 0x32FU) {
+      safety.byd_acc_seen_ts[2] = safety_ts + 1U;
     }
   }
 
@@ -159,6 +185,29 @@ static bool byd_button_checks(const CANPacket_t *msg) {
     }
   }
   return violation;
+}
+
+// Group freshness (vendor §8.3 parity): the trio is one unit - an OP frame
+// that CLAIMS an active ACC session (AccControlActive=1) is only honoured
+// while all three bus-2 source slots are fresh. This is the anti-frozen-
+// radar guard: a stale domain whose last frame OP is echoing can never be
+// escalated into an OP command, and one dead member (e.g. the AEB frame
+// silencing while the CMD keeps blipping) voids the whole group claim.
+// The relay channels (AccControlActive=0, and the 0x32D/0x32F echoes) stay
+// ungated: they are verbatim stock traffic and blocking them would fault
+// the dash instead of protecting it.
+static bool byd_acc_group_fresh(void) {
+  // slots store safety_ts + 1 (0 = never seen), so age against the same bias
+  const uint32_t now = safety_ts + 1U;
+  for (uint8_t i = 0U; i < 3U; i++) {
+    if (safety.byd_acc_seen_ts[i] == 0U) {
+      return false;
+    }
+    if (safety_get_ts_elapsed(now, safety.byd_acc_seen_ts[i]) > BYD_ACC_GROUP_TIMEOUT_US) {
+      return false;
+    }
+  }
+  return true;
 }
 
 static bool byd_tx_hook(const CANPacket_t *msg) {
@@ -263,7 +312,9 @@ static bool byd_tx_hook(const CANPacket_t *msg) {
 
     bool violation = false;
     if (acc_control_active) {
-      violation |= !safety.controls_allowed;
+      // claiming an active session: needs OP permission AND a fresh bus-2
+      // source group (see byd_acc_group_fresh)
+      violation |= !safety.controls_allowed || !byd_acc_group_fresh();
     }
     // same semantics as helpers.h's safety_max_limit_check(val, 40, -80)
     violation |= (desired_accel_raw > 40) || (desired_accel_raw < -80);
@@ -371,6 +422,24 @@ static safety_config byd_init(uint16_t param) {
     {.msg = {{0x32D, 2, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_HUD_ADAS (camera side, bus 2)
   };
 
+  // LONG: torque-path checks plus the other two ACC-domain members on bus 2.
+  // Required so byd_rx_hook actually SEES them (the core only dispatches the
+  // mode hook for whitelisted addresses) and so the generic 1 s lag check
+  // covers the whole trio, not just 0x32D. Both are continuous 50 Hz radar
+  // broadcasts when the ADAS branch is powered (carstate parses them at 50 Hz
+  // too) - requiring them adds no new failure mode beyond 0x32D already having.
+  static RxCheck byd_rx_checks_long[] = {
+    {.msg = {{0x11F, 0, 5, 100U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // EPS
+    {.msg = {{0x122, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // WHEEL_SPEED (all zeros on Song Plus, liveness only)
+    {.msg = {{0x1F0, 0, 8, 20U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ESP_SPEED (real vehicle speed)
+    {.msg = {{0x242, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // DRIVE_STATE
+    {.msg = {{0x342, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // PEDAL
+    {.msg = {{0x32D, 2, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_HUD_ADAS (camera side, bus 2)
+    {.msg = {{0x32E, 2, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_CMD source (bus 2, group slot 1)
+    {.msg = {{0x32F, 2, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_AEB source (bus 2, group slot 2)
+    {.msg = {{0x318, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_EPS_STATE
+  };
+
   // RELAY_ONLY: host TX rejected in byd_tx_hook; the whitelist cannot be
   // zero-length, so this never-matched sentinel entry is belt-and-suspenders.
   static const CanMsg BYD_TX_MSGS_RELAY[] = {
@@ -397,7 +466,7 @@ static safety_config byd_init(uint16_t param) {
     SET_RX_CHECKS(byd_rx_checks_angle, ret);
   } else if (GET_FLAG(param, BYD_PARAM_LONGITUDINAL)) {
     SET_TX_MSGS(BYD_TX_MSGS_LONG, ret);
-    SET_RX_CHECKS(byd_rx_checks_torque, ret);
+    SET_RX_CHECKS(byd_rx_checks_long, ret);
   } else {
     SET_TX_MSGS(BYD_TX_MSGS_TORQUE, ret);
     SET_RX_CHECKS(byd_rx_checks_torque, ret);

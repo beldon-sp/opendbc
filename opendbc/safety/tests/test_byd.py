@@ -392,9 +392,19 @@ class TestBydSafetyLong(BydTorqueTestBase, common.CarSafetyTest, common.DriverTo
     values = {"AcceleratorPedal": gas}
     return self.packer.make_can_msg_safety("PEDAL", 0, values)
 
+  def _feed_acc_group(self, main_on=True):
+    # byd.h gates AccControlActive=1 claims on a FRESH bus-2 source group
+    # (0x32D/0x32E/0x32F, vendor §8.3 parity). One frame per member marks all
+    # three slots fresh at the current timer. 0x32D is fed as a real posture
+    # frame (its hook also drives acc_main_on); 0x32E/0x32F only need to exist.
+    self._rx(self._pcm_status_msg(main_on))
+    self._rx(common.make_msg(2, 0x32E))
+    self._rx(common.make_msg(2, 0x32F))
+
   def test_accel_cmd_active(self):
     # OP commanding (AccControlActive=1): accel within [-4, 2] m/s2 and
     # controls_allowed required for ANY accel value (the stale-echo guard)
+    self._feed_acc_group()
     self.safety.set_controls_allowed(True)
     self.assertTrue(self._tx(self._accel_cmd_msg(self.INACTIVE_ACCEL_RAW, acc_control_active=1)))
     # bounds
@@ -420,6 +430,69 @@ class TestBydSafetyLong(BydTorqueTestBase, common.CarSafetyTest, common.DriverTo
     # out of bounds is never allowed
     self.assertFalse(self._tx(self._accel_cmd_msg(self.MIN_ACCEL_RAW - 1, acc_control_active=0)))
     self.assertFalse(self._tx(self._accel_cmd_msg(self.MAX_ACCEL_RAW + 1, acc_control_active=0)))
+
+  # --- ACC trio group liveness gate (vendor §8.3 parity, see byd.h) ---
+
+  GROUP_TIMEOUT_US = 1000000  # BYD_ACC_GROUP_TIMEOUT_US
+
+  def test_acc_group_never_seen_blocks_active(self):
+    # fresh mode init: slots empty -> an OP frame claiming an active session
+    # is a pure injection (nothing on the camera bus says the domain is alive)
+    self._reset_safety_hooks()
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx(self._accel_cmd_msg(self.INACTIVE_ACCEL_RAW, acc_control_active=1)))
+    # relay claim (active=0) and the pure echoes never depend on the group
+    self.assertTrue(self._tx(self._accel_cmd_msg(self.INACTIVE_ACCEL_RAW, acc_control_active=0)))
+    self.assertTrue(self._tx(common.make_msg(0, 0x32D)))
+    self.assertTrue(self._tx(common.make_msg(0, 0x32F)))
+
+  def test_acc_group_membership_required(self):
+    # any single missing member voids the whole group
+    for missing in (0x32D, 0x32E, 0x32F):
+      self._reset_safety_hooks()
+      self.safety.set_timer(0)
+      self.safety.set_controls_allowed(True)
+      for addr in (0x32D, 0x32E, 0x32F):
+        if addr != missing:
+          self._rx(self._pcm_status_msg(True)) if addr == 0x32D else self._rx(common.make_msg(2, addr))
+      self.assertFalse(self._tx(self._accel_cmd_msg(self.INACTIVE_ACCEL_RAW, acc_control_active=1)),
+                       msg=f"group must be void while {missing:#x} was never seen")
+
+  def test_acc_group_timeout_voids_active(self):
+    self._feed_acc_group()
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(self._tx(self._accel_cmd_msg(self.INACTIVE_ACCEL_RAW, acc_control_active=1)))
+    # just inside the window: still allowed
+    self.safety.set_timer(self.GROUP_TIMEOUT_US - 10)
+    self.assertTrue(self._tx(self._accel_cmd_msg(self.INACTIVE_ACCEL_RAW, acc_control_active=1)))
+    # past the window with NO bus-2 traffic: a frozen domain echoed by OP
+    # must not keep an active claim alive
+    self.safety.set_timer(self.GROUP_TIMEOUT_US + 10)
+    self.assertFalse(self._tx(self._accel_cmd_msg(self.INACTIVE_ACCEL_RAW, acc_control_active=1)))
+    # one member going stale voids the group, the other two don't keep it up
+    self._reset_safety_hooks()
+    self.safety.set_timer(0)
+    self._feed_acc_group()
+    self.safety.set_timer(200000)
+    self._rx(common.make_msg(2, 0x32E))
+    self._rx(common.make_msg(2, 0x32F))
+    self.safety.set_timer(self.GROUP_TIMEOUT_US + 500000)
+    self.assertFalse(self._tx(self._accel_cmd_msg(self.INACTIVE_ACCEL_RAW, acc_control_active=1)))
+    # full refresh brings the claim channel back
+    self._feed_acc_group()
+    self.assertTrue(self._tx(self._accel_cmd_msg(self.INACTIVE_ACCEL_RAW, acc_control_active=1)))
+
+  def test_acc_group_ignores_bus0_echoes(self):
+    # only the bus-2 SOURCE counts: OP echoing a stale frame onto bus 0 must
+    # not re-mark its slot (that is the exact stale-echo hazard the vendor
+    # group check exists to catch)
+    self._reset_safety_hooks()
+    self.safety.set_timer(0)
+    self.safety.set_controls_allowed(True)
+    for addr in (0x32D, 0x32E, 0x32F):
+      for _ in range(10):
+        self._rx(common.make_msg(0, addr))
+    self.assertFalse(self._tx(self._accel_cmd_msg(self.INACTIVE_ACCEL_RAW, acc_control_active=1)))
 
   def test_torque_req_mismatch(self):
     # torque request with LKAS_Active=0 is blocked (no tolerance on mismatch)
