@@ -154,6 +154,18 @@ class CarControllerParams:
   # classification (route_curvature.py uses 1/R thresholds).
   STEER_CURVE_EXIT_K = 0.0015        # 1/m curvature to count as "in a curve"
   STEER_CURVE_EXIT_VMIN = 5.0        # m/s minimum speed for the yaw/v curvature to mean anything
+  # Highway refusal fast path (2026-12-20 route17 rlog: seg36/40/41 dead
+  # sessions at 90-116 km/h, SOLID prep=1+act=0+mt=0+err=0+warn=0 for 8-11 s,
+  # latActive kept up the whole time — the 12-13 build predates the watchdog).
+  # Past this speed a silent dead rack drifts 61 m per 2 s at 110 km/h, so the
+  # watchdog fires early (HIGHWAY_BYPASS_FRAMES, same geometry as the curve
+  # bypass, seen_active-gated identically) and CarEvents shortens the
+  # solid-refusal disable horizon to STEER_HIGHWAY_DISABLE_S. Below it, the
+  # 2 s alert + 10 s disable stand (low-speed flapping sagas, route 38, proved
+  # the patient geometry right — and the escalated 4 s gap stays: these
+  # refusals run 10 s+, a short retry gap would just storm into the wound).
+  STEER_HIGHWAY_REFUSAL_V = 22.0     # m/s (~80 km/h): route17 onsets all ran 90-116, margin below
+  STEER_HIGHWAY_DISABLE_S = 3.0      # s of solid steerFaultTemporary at highway speed -> soft disable
   # Stuck-prepared driver alert (2026-12-13 14:14, route 0000001b seg11):
   # the guard-B reset cycle ran EXACTLY as designed against the stuck EPS
   # (1.2 s detect -> 80 ms ramp -> ~0.9 s Active=0 silence -> fresh burst,

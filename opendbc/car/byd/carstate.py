@@ -79,6 +79,16 @@ class StuckPreparedWatchdog:
   # clean handshake never sets.
   CURVE_BYPASS_FRAMES = 30
 
+  # Highway refusal fast path (2026-12-20 route17 rlog: dead sessions at
+  # 90-116 km/h ran 8-11 s of SOLID prep=1+act=0+mt=0+err=0+warn=0 while
+  # latActive stayed up — at 110 km/h a dead rack drifts 61 m per 2 s and the
+  # 12-13 build had no alert at all). Past STEER_HIGHWAY_REFUSAL_V the refusal
+  # signature fires at STEER_HIGHWAY_BYPASS_FRAMES (0.6 s, same geometry as
+  # the curve bypass) instead of the nominal 2 s. Same seen_active gate: a
+  # highway first engage whose EPS is slow to accept looks identical to a
+  # refusal and must not false-fire an audible alert.
+  HIGHWAY_BYPASS_FRAMES = 30
+
   def __init__(self, frames: int):
     self.frames = frames
     self.count = 0
@@ -93,7 +103,7 @@ class StuckPreparedWatchdog:
 
   def update(self, prepared: bool, cruise_activated: bool, main_torque: float,
              brake_pressed: bool, counter: int, err2_lead: bool = False,
-             curve: bool = False) -> bool:
+             curve: bool = False, highway: bool = False) -> bool:
     if self.last_counter is None:
       new_frame = True
     elif counter != self.last_counter:
@@ -132,7 +142,8 @@ class StuckPreparedWatchdog:
         # engage with a slow EPS would false-fire (same signature, no fault
         # bit behind it).
         if (err2_lead and self.count >= self.ERR2_LEAD_FRAMES) or \
-           (curve and self.seen_active and self.count >= self.CURVE_BYPASS_FRAMES):
+           (curve and self.seen_active and self.count >= self.CURVE_BYPASS_FRAMES) or \
+           (highway and self.seen_active and self.count >= self.HIGHWAY_BYPASS_FRAMES):
           self.count = self.frames * 2  # >= both the rolling and 2x thresholds
       else:
         self.break_count += 1
@@ -575,11 +586,15 @@ class CarState(CarStateBase):
     # noise-dominated so it never counts as a curve.
     curve = ret.vEgo > CarControllerParams.STEER_CURVE_EXIT_VMIN and \
       abs(ret.yawRate) / ret.vEgo > CarControllerParams.STEER_CURVE_EXIT_K
+    # highway bypass input (see StuckPreparedWatchdog.HIGHWAY_BYPASS_FRAMES):
+    # the dead-rack drift distance scales with speed, so past ~80 km/h the
+    # refusal signature fires 3x sooner (0.6 s) — route17 seg36/40/41
     ret.steerFaultTemporary = self.stuck_watchdog.update(
       self.lkas_prepared, self.cruise_activated,
       int(cp.vl["ACC_EPS_STATE"]["MainTorque"]), ret.brakePressed,
       int(cp.vl["ACC_EPS_STATE"]["Counter"]),
-      err2_lead=self.err2_hold_ticks > 0, curve=curve)
+      err2_lead=self.err2_hold_ticks > 0, curve=curve,
+      highway=ret.vEgo > CarControllerParams.STEER_HIGHWAY_REFUSAL_V)
 
     # Refusal onset attribution (C1, see the err2 hold above): a genuine
     # mid-session EPS kick = act 1->0 while the driver still has ACC main on
