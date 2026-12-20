@@ -191,6 +191,12 @@ class CarController(CarControllerBase):
     # Guard B is exempt here too: bounded dormancy is not a dead stream to
     # stand down, and its churn would punch holes in the 0x316 flow.
     brake_yield = bool(CS.out.brakePressed) and not CS.cruise_activated
+    # Highway veto: past this speed the retry holds widen to the dev-tici proven
+    # values so a stand-down re-arm lands PAST the EPS self-heal band instead of
+    # inside it (route17: our fast 0.6/1.2 s holds re-armed into the refusal and
+    # propped 8-11 s dead sessions open - dev-tici's 3/6 s never kicked). Below
+    # it the low-speed fast holds stay. See values.py for the full reasoning.
+    highway = CS.out.vEgo > CarControllerParams.STEER_HIGHWAY_REFUSAL_V
     if brake_yield:
       demand = 0
 
@@ -266,7 +272,14 @@ class CarController(CarControllerBase):
       # tick the escalated hold instead of the fixed retry hold. The 9 s
       # engage-wait trigger is a different class (never a refused session) -
       # it stands down without arming the escalation.
-      if self.refused_gap_counts and self.c0_prep_frames >= CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES and \
+      if highway:
+        # Highway veto: widen past the EPS self-heal band (dev-tici's proven
+        # 6 s), and drive it through the refused_gap_frames tick so the decay
+        # loop below keeps the full hold instead of dropping to the 1.2 s fast
+        # cycle. This is what dev-tici did implicitly and never kicked at speed.
+        self.c0_hold_frames = CarControllerParams.STEER_HIGHWAY_C0_RETRY_HOLD_FRAMES
+        self.refused_gap_frames = CarControllerParams.STEER_HIGHWAY_C0_RETRY_HOLD_FRAMES
+      elif self.refused_gap_counts and self.c0_prep_frames >= CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES and \
          self.refused_cycles >= 1:
         self.c0_hold_frames = self.refused_gap_counts
         self.refused_gap_frames = self.refused_gap_counts
@@ -333,7 +346,13 @@ class CarController(CarControllerBase):
       self.echo_frames += 1
       if self.echo_frames >= CarControllerParams.STEER_ECHO_GUARD_FRAMES:
         self.echo_frames = 0
-        self.echo_hold_frames = CarControllerParams.STEER_ECHO_RETRY_HOLD_FRAMES
+        # Highway veto (route17): all three dead sessions OPENED with exactly
+        # this stand-down - at speed the EPS reclaims the session on a ~0.45 s
+        # Active gap, so the 0.6 s hold re-arms inside its refusal band. dev-tici
+        # held 3 s at highway and never kicked; the low-speed fast re-engage
+        # (user spec 2026-12-13) stays below STEER_HIGHWAY_REFUSAL_V.
+        self.echo_hold_frames = CarControllerParams.STEER_HIGHWAY_ECHO_RETRY_HOLD_FRAMES if highway \
+          else CarControllerParams.STEER_ECHO_RETRY_HOLD_FRAMES
     else:
       self.echo_frames = 0
     if self.echo_hold_frames > 0 and not CS.steer_warning:

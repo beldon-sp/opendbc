@@ -166,6 +166,21 @@ class CarControllerParams:
   # refusals run 10 s+, a short retry gap would just storm into the wound).
   STEER_HIGHWAY_REFUSAL_V = 22.0     # m/s (~80 km/h): route17 onsets all ran 90-116, margin below
   STEER_HIGHWAY_DISABLE_S = 3.0      # s of solid steerFaultTemporary at highway speed -> soft disable
+  # Highway refusal hold veto (2026-12-20, route17 sendcan cross-check against
+  # the dev-tici line which NEVER saw a highway kick). The route17 dead sessions
+  # all OPENED with our own Guard C echo stand-down (0x316 Active=0 for ~0.45 s
+  # at 97-112 km/h), and the BYD EPS reclaims the LKAS session on a high-speed
+  # Active gap, then sits prep=1+act=0 for its 3.5-4.2 s self-heal band. The
+  # low-speed fast-reconnect holds (echo 0.6 s / c0 1.2 s, both shortened by
+  # f6291568 2026-12-13 02:35 - nine hours before the route17 drive) re-arm
+  # INSIDE that band, so each retry is refused again and the dead session is
+  # propped open for 8-11 s. Past STEER_HIGHWAY_REFUSAL_V, hold the retry at the
+  # dev-tici proven values (echo 3 s / c0 6 s) so the next burst lands PAST the
+  # self-heal band. Below it the fast holds stay (routes 38/39 flapping/churn
+  # proved patient low-speed re-arm is the right UX). The stand-down itself is
+  # kept - the EPS really did drop MainTorque - only the retry timing changes.
+  STEER_HIGHWAY_ECHO_RETRY_HOLD_FRAMES = 150  # 50 Hz: 3.0 s (dev-tici STEER_ECHO_RETRY_HOLD_FRAMES)
+  STEER_HIGHWAY_C0_RETRY_HOLD_FRAMES = 300    # 50 Hz: 6.0 s (dev-tici STEER_C0_RETRY_HOLD_FRAMES)
   # Stuck-prepared driver alert (2026-12-13 14:14, route 0000001b seg11):
   # the guard-B reset cycle ran EXACTLY as designed against the stuck EPS
   # (1.2 s detect -> 80 ms ramp -> ~0.9 s Active=0 silence -> fresh burst,
