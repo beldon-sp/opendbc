@@ -165,7 +165,19 @@ class CarControllerParams:
   # the patient geometry right — and the escalated 4 s gap stays: these
   # refusals run 10 s+, a short retry gap would just storm into the wound).
   STEER_HIGHWAY_REFUSAL_V = 22.0     # m/s (~80 km/h): route17 onsets all ran 90-116, margin below
-  STEER_HIGHWAY_DISABLE_S = 3.0      # s of solid steerFaultTemporary at highway speed -> soft disable
+  # Highway takeover horizon (2026-12-20, user safety review): the REAL risk of
+  # a route17 dead session is not the retry spacing (the EPS refuses everything
+  # for 8-11 s regardless - a fast retry buys zero assist time), it is driving
+  # under an ENGAGED badge with a dead rack before the driver is pulled in.
+  # 3.0 s of stand-down showed = ~110 m at 110 km/h, unacceptable. Past
+  # STEER_HIGHWAY_REFUSAL_V the takeover timeline is: watchdog fires at
+  # HIGHWAY_BYPASS_FRAMES (0.6 s, gated on a MID-SESSION act 1->0 drop so a
+  # slow engage handshake - same signature, up to 2.9 s vendor-accepted - is
+  # never mistaken for a kick) then soft-disable STEER_HIGHWAY_DISABLE_S later:
+  # the driver is explicitly taking over ~1.1 s (~34 m) after the kick instead
+  # of ~3.6 s (~110 m). The counter only runs on a SOLID steerFaultTemporary
+  # (it resets whenever the flag clears), so a transient blip cannot disengage.
+  STEER_HIGHWAY_DISABLE_S = 0.5      # s of solid steerFaultTemporary at highway speed -> soft disable
   # Highway refusal hold veto (2026-12-20, route17 sendcan cross-check against
   # the dev-tici line which NEVER saw a highway kick). The route17 dead sessions
   # all OPENED with our own Guard C echo stand-down (0x316 Active=0 for ~0.45 s
