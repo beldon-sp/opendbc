@@ -181,7 +181,7 @@ def create_can_steer_command(packer, steer_angle, steer_req, is_standstill, raw_
 
 def create_accel_command(packer, accel, enabled, active, resume, radar_acc_msg, raw_cnt,
                          cruise_standstill=False, stopping=False, starting=False,
-                         minimal_brake=False, a_ego=0.0, jerk=0.0):
+                         minimal_brake=False, a_ego=0.0, jerk=0.0, force_standby=False):
   """50 Hz, transparent ACC_CMD (814) replacement for OP longitudinal control.
 
   Rebuilt to match the vendor op_byd decompile (bydcan.create_accel_command,
@@ -282,6 +282,14 @@ def create_accel_command(packer, accel, enabled, active, resume, radar_acc_msg, 
 
   values["Counter"] = raw_cnt
   values["SETME2_0xF"] = 0xF
+
+  # panda gate mirror (carcontroller 2026-12-20): when the firmware's
+  # controls_allowed is down, an AccControlActive=1 frame is hard-blocked
+  # (safetyTxBlocked) - degrade to a standby relay instead. Applies to both
+  # the echo path (the radar may still claim the session) and the demand
+  # path (CC.longActive lags the disengage latency).
+  if force_standby:
+    values["AccControlActive"] = 0
 
   dat = packer.make_can_msg("ACC_CMD", 0, values)[1]
   values["CheckSum"] = byd_checksum(0xAF, dat[:-1])

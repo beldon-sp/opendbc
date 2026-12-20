@@ -44,6 +44,23 @@ RESUME_SOFT_FRAMES = 75     # at the 50 Hz ACC_CMD rate
 RESUME_DECEL_MIN = -0.6     # m/s^2 comfort floor during the window
 RESUME_SOFT_ABORT = -2.0    # plan demand beyond this exits the window
 
+# panda TX-gate mirror (2026-12-20, the txblk 391-frame bursts). The firmware
+# drops safety.controls_allowed via pcm_cruise_check(acc_main_on): acc_main_on
+# is the MAIN posture of the stock camera's 0x32D on bus 2 (AccOn1 or AccState
+# in {1,2,3,5}) with a 60-frame / 1.2 s fall debounce (byd.h
+# BYD_ACC_MAIN_FALL_HOLD, whose own comment names this exact hazard: "OP still
+# sending, panda already refusing would punch holes into the 0x316/0x32E
+# streams"). When it is down, every 0x316 with LKAS_Active=1/nonzero torque
+# and every 0x32E with AccControlActive=1 is hard-blocked - and OP stays
+# engaged through the whole selfdrived disengage latency, so the route
+# 00000033 EPS-refusal saga recorded +177 blocked frames in one burst (3.5 s
+# of missing control commands; the next accepted frame lands as a full step -
+# the 加速/刹车过猛 feel). Mirror the same posture here with a slightly
+# shorter hold: declaring standby EARLY is always safe (a standby frame is
+# accepted by the firmware regardless of controls_allowed), declaring late
+# is what produces the holes.
+ACC_MAIN_FALL_MIRROR_S = 1.0  # panda debounces 60 frames @ 50 Hz = 1.2 s
+
 class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP, CP_SP):
     super().__init__(dbc_names, CP, CP_SP)
@@ -93,6 +110,10 @@ class CarController(CarControllerBase):
                                         round(_gap_ms / 20)))
     self.refused_cycles = 0        # reset-cycle count in the current refusal saga
     self.refused_gap_frames = 0    # frames of escalated hold in the current gap
+
+    # panda TX-gate mirror state (see ACC_MAIN_FALL_MIRROR_S above)
+    self.acc_main_hold = 0               # card-loop frames of main-posture absence
+    self.panda_controls_allowed = False  # mirrored firmware controls_allowed
 
     # longitudinal output state: the accel value actually last broadcast on
     # 0x32E (m/s^2, OP units) - the reference the slew limiter ramps from so
@@ -329,10 +350,17 @@ class CarController(CarControllerBase):
     # semantics already handle the brake-cancel case: guard B bounds any
     # dead-session stream, so the old 0.08-0.12 s re-arm gap after every
     # brake release disappears entirely.
+    # panda gate mirror (2026-12-20): with the firmware's controls_allowed
+    # down, ANY frame with LKAS_Active=1 - request 0 included - is hard-blocked,
+    # so the engage burst must be gated too, not just the torque. Mirror-down
+    # degenerates the whole path to the idle echo (Active=0, torque 0), which
+    # the firmware accepts regardless; when the mirror recovers, the normal
+    # engage burst runs on its own.
     allow = CC.latActive and not CS.out.standstill \
       and not CS.torque_failed and not CS.steer_error and not self.conflict \
       and self.c0_hold_frames == 0 \
-      and not CS.steer_warning and self.echo_hold_frames == 0
+      and not CS.steer_warning and self.echo_hold_frames == 0 \
+      and self.panda_controls_allowed
 
     if self.lkas_active:
       if CS.torque_failed:
@@ -375,7 +403,7 @@ class CarController(CarControllerBase):
         if self.apply_torque_last == 0:
           self.lkas_active = False
           self.silence_counter = 0
-          if CC.latActive and not CS.torque_failed and not CS.steer_error:
+          if CC.latActive and self.panda_controls_allowed and not CS.torque_failed and not CS.steer_error:
             self.retry_burst = 3
     else:
       if allow:
@@ -471,7 +499,16 @@ class CarController(CarControllerBase):
       radar = CS.radar_acc_msg
       session_active = bool(radar.get("AccControlActive", 0)) and \
         bool(radar.get("AccReqNotStandstill", 0))
-      long_active = CC.longActive and not CS.out.brakePressed and session_active
+      # panda gate mirror (2026-12-20): CC.longActive lags the firmware's
+      # controls_allowed by the whole selfdrived disengage latency, and an
+      # AccControlActive=1 sent inside that window is hard-blocked frame by
+      # frame (route 00000033: +177 blocked frames in one burst = 3.5 s of
+      # missing commands). Gate the ACTIVE claim on the mirror: the demand
+      # then flows as a coherent standby relay instead of a hole in the
+      # stream, and the slew baseline (accel_cmd_sent) tracks the relayed
+      # value so re-engage ramps from what the VCU actually saw.
+      long_active = CC.longActive and not CS.out.brakePressed and session_active \
+        and self.panda_controls_allowed
       # gate edge -> arm the soft-resume window (see the clamp below)
       if long_active and self.long_gate_prev is False:
         self.resume_soft_frames = RESUME_SOFT_FRAMES
@@ -560,7 +597,7 @@ class CarController(CarControllerBase):
         self.packer, accel, CC.enabled, long_active, resume, radar, raw_cnt,
         cruise_standstill=bool(CS.out.cruiseState.standstill), stopping=stopping,
         starting=starting, minimal_brake=minimal_brake, a_ego=CS.out.aEgo,
-        jerk=CC.actuators.jerk)
+        jerk=CC.actuators.jerk, force_standby=not self.panda_controls_allowed)
       can_sends.append(sent)
       # the exact value the VCU will act on (post shaping + 0.05/-5
       # quantization, read back from our own frame) is the ramp reference
@@ -570,8 +607,33 @@ class CarController(CarControllerBase):
       if CS.aeb_msg:
         can_sends.append(bydcan.create_acc_aeb_command(self.packer, CS.aeb_msg, raw_cnt))
 
+  def _update_panda_gate_mirror(self, CS) -> None:
+    """Mirror byd.h's acc_main_on -> controls_allowed (100 Hz card loop).
+
+    raw_main is the same test as the firmware rx hook applies to the stock
+    camera's 0x32D on bus 2 (AccOn1 or AccState in {1,2,3,5}); the fall
+    debounce is TIME-based here (ACC_MAIN_FALL_MIRROR_S at the 100 Hz card
+    rate) instead of frame-based at 50 Hz, biased short as designed above.
+    The camera's AccOn1 survives brake-cancel / CANCEL / the radar's 60-110 ms
+    session blips by itself, so this mirror is up through everything except a
+    real main-off - exactly when the firmware starts refusing our command
+    frames and the TX must soft-standby instead of punching holes."""
+    acc_main_raw = bool(CS.adas_msg) and (
+      bool(CS.adas_msg.get("AccOn1", 0)) or
+      int(CS.adas_msg.get("AccState", 0)) in (1, 2, 3, 5))
+    if acc_main_raw:
+      self.acc_main_hold = 0
+      self.panda_controls_allowed = True
+    else:
+      self.acc_main_hold += 1
+      self.panda_controls_allowed = \
+        self.acc_main_hold < round(ACC_MAIN_FALL_MIRROR_S * 100)
+
   def update(self, CC, CC_SP, CS, now_nanos):
     can_sends = []
+
+    # refresh the firmware-gate mirror FIRST: both TX paths below consult it
+    self._update_panda_gate_mirror(CS)
 
     # Transmit the spoofed 0x316 at 50 Hz UNCONDITIONALLY (engaged or not).
     # The camera's own 0x316 is blocked from relaying bus2->bus0 by the

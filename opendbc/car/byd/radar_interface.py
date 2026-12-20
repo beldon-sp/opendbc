@@ -101,6 +101,22 @@ B7_LO = 1
 B7_HI = 245          # >=246 is the loss-edge band, not a trustworthy gap
 VREL_DIFF_FRAMES = 10  # 0.4 s @ 25 Hz: steady noise ~0, delay 0.24 s
 
+# HUD-bar fallback warmup (2026-12-20 ghost-lead fix): the bar table is
+# TIME-GAP quantization - seven discrete meters values {6,13,22,35,50,70,90}.
+# b7/presence blips (the gate flaps for single frames every few seconds, and
+# 0x10A Presence leaves 7 momentarily) used to swap the precise b7 lead for
+# the nearest bar and back: 2026-12-20 route 00000033 recorded the
+# 35.0 -> 22 -> 13 -> 35 sawtooth on trackId 1 - a 13-22 m teleport at every
+# blip that radard's association matcher fused into a phantom lead (the
+# ghost-braking complaint). Require the fused chain (b7 AND tang slots) to
+# be absent for ~1.0 s before the fallback may publish: short blips now
+# produce NO point at all (radard ages the KF out and its vision fallback
+# covers a 1 s radar gap safely), and only sustained b7 loss - the case the
+# fallback was designed for - still gets the bar guess. During the warmup
+# window pts[HUD_TRACK_ID] is popped so a stale point never carries across
+# a gap (the b7 writer leaves it in place when it returns False).
+HUD_FALLBACK_WARMUP_FRAMES = 25  # update() runs at the ~25 Hz watch cadence
+
 
 def _create_track_can_parser(CP):
   return CANParser(DBC[CP.carFingerprint][Bus.radar], [(addr, TRACK_FREQ) for addr in TRACK_MSGS], TRACK_BUS)
@@ -134,6 +150,7 @@ class RadarInterface(RadarInterfaceBase):
     self.slot_table_level = SLOT_TABLE_DEFAULT
     self._slot_decoder = MultitargetDecoder()
     self._slot_pending: list[dict] = []
+    self._fallback_absent = 0  # consecutive fused-chain-absent frames (HUD warmup)
 
   def _update_tracks(self) -> bool:
     """Refresh points from valid MRR slots. True if any slot is valid."""
@@ -294,7 +311,19 @@ class RadarInterface(RadarInterfaceBase):
 
     if not self._update_tracks():
       if not self._update_lead_b7():
-        self._update_hud()
+        self._fallback_absent += 1
+        if self._fallback_absent >= HUD_FALLBACK_WARMUP_FRAMES:
+          # sustained fused-chain loss: the bar fallback is the designed
+          # degradation path (display-only, NaN vRel)
+          self._update_hud()
+        else:
+          # warmup window: publish nothing - and pop any stale pts[1] the
+          # b7 writer left behind, so no frozen point carries across the gap
+          self.pts.pop(HUD_TRACK_ID, None)
+      else:
+        self._fallback_absent = 0
+    else:
+      self._fallback_absent = 0
     self._update_slot_points()
 
     ret.points = list(self.pts.values())
