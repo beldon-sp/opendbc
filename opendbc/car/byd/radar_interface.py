@@ -59,6 +59,7 @@ dPath/distance/velocity sanity with a farther-than-vision veto and a
 "strongly visible" vision fallback - so a bad-quality lead is dropped, not
 trusted; HUD-bar points never enter at all (measured=False)).
 """
+
 from collections import deque
 from statistics import median
 
@@ -96,10 +97,16 @@ HUD_TRACK_ID = 1
 SLOT_TABLE_LEVEL_MAX = 2
 SLOT_TABLE_DEFAULT = 1
 
+# Display ghost warmup (2026-12-20, route 00000037): consecutive finished
+# slot-table cycles a brand-new track must survive before its point is
+# published. One cycle is the decode-edge blip band; real targets hold their
+# slot across cycles. The control track (trackId 1, b7/tang) is untouched.
+SLOT_DISPLAY_MIN_CYCLES = 2
+
 # ④f/④a lead gate + diff window (radar_dvrel_quality.py quantification)
 PRESENCE_VISIBLE = 7
 B7_LO = 1
-B7_HI = 245          # >=246 is the loss-edge band, not a trustworthy gap
+B7_HI = 245  # >=246 is the loss-edge band, not a trustworthy gap
 VREL_DIFF_FRAMES = 10  # 0.4 s @ 25 Hz: steady noise ~0, delay 0.24 s
 
 # HUD-bar fallback tier: DISABLED entirely 2026-12-20 (route 00000035). The
@@ -147,6 +154,11 @@ class RadarInterface(RadarInterfaceBase):
     self.slot_table_level = SLOT_TABLE_DEFAULT
     self._slot_decoder = MultitargetDecoder()
     self._slot_pending: list[dict] = []
+    # 2026-12-20 display ghost filter: valid slot-table cycles seen for a
+    # track before its point may be published. A brand-new track must prove
+    # itself across consecutive cycles; single-cycle blips (decode-edge
+    # artifacts) never reach the display.
+    self._slot_age: dict[int, int] = {}
 
   def _update_tracks(self) -> bool:
     """Refresh points from valid MRR slots. True if any slot is valid."""
@@ -195,20 +207,30 @@ class RadarInterface(RadarInterfaceBase):
     PINNED (2026-11-02, trusted band 8-60 m); other unpinned fields
     (attributes) stay NaN-isolated."""
     for o in self._slot_pending:
-      if not o['valid'] or o['d'] is None:
+      if not o["valid"] or o["d"] is None:
         continue
-      tid = o['track_id']
+      tid = o["track_id"]
+      # display ghost warmup (2026-12-20, route 00000037): count consecutive
+      # valid cycles and hold the point back until the track has been alive
+      # for SLOT_DISPLAY_MIN_CYCLES - a miss wipes both the point and the age
+      age = self._slot_age.get(tid, 0) + 1
+      self._slot_age[tid] = age
+      if age < SLOT_DISPLAY_MIN_CYCLES:
+        # also drop a stale point an earlier cycle published, so a blip never
+        # leaves anything behind
+        self.pts.pop(tid, None)
+        continue
       if tid not in self.pts:
         self.pts[tid] = structs.RadarData.RadarPoint()
         self.pts[tid].trackId = tid
       pt = self.pts[tid]
-      pt.dRel = o['d']
+      pt.dRel = o["d"]
       # yRel PINNED 2026-11-02 (byd-radar-y-wire-port 2.7): C-F0 lateral code,
       # trusted band 8-60 m (Y_BAND_*); outside it stays NaN-isolated
-      y = o.get('y_rel')
-      pt.yRel = y if y is not None else float('nan')
-      has_v = o['v_rel'] is not None
-      pt.vRel = o['v_rel'] if has_v else float('nan')  # 0.47 m/s quantized
+      y = o.get("y_rel")
+      pt.yRel = y if y is not None else float("nan")
+      has_v = o["v_rel"] is not None
+      pt.vRel = o["v_rel"] if has_v else float("nan")  # 0.47 m/s quantized
       # NOTE(port): aRel/yvRel/measured are deprecated-group members in this
       # fork's RadarPoint. The measured=False display discipline is enforced
       # structurally instead: a NaN-vRel point can never pass this fork's
@@ -219,6 +241,9 @@ class RadarInterface(RadarInterfaceBase):
     for tid in list(self.pts.keys()):
       if tid >= SLOT_TRACK_ID_BASE and tid not in live:
         del self.pts[tid]
+    for tid in list(self._slot_age.keys()):
+      if tid not in live:
+        del self._slot_age[tid]
     self._slot_pending = []
 
   def _update_lead_b7(self) -> bool:
