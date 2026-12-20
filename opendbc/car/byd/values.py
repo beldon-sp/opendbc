@@ -186,13 +186,46 @@ class CarControllerParams:
   # low-speed fast-reconnect holds (echo 0.6 s / c0 1.2 s, both shortened by
   # f6291568 2026-12-13 02:35 - nine hours before the route17 drive) re-arm
   # INSIDE that band, so each retry is refused again and the dead session is
-  # propped open for 8-11 s. Past STEER_HIGHWAY_REFUSAL_V, hold the retry at the
-  # dev-tici proven values (echo 3 s / c0 6 s) so the next burst lands PAST the
-  # self-heal band. Below it the fast holds stay (routes 38/39 flapping/churn
-  # proved patient low-speed re-arm is the right UX). The stand-down itself is
-  # kept - the EPS really did drop MainTorque - only the retry timing changes.
-  STEER_HIGHWAY_ECHO_RETRY_HOLD_FRAMES = 150  # 50 Hz: 3.0 s (dev-tici STEER_ECHO_RETRY_HOLD_FRAMES)
+  # propped open for 8-11 s. Below STEER_HIGHWAY_REFUSAL_V the fast holds stay
+  # (routes 38/39 flapping/churn proved patient low-speed re-arm is the right
+  # UX). Past it the c0 retry keeps the dev-tici proven 6 s hold so a re-burst
+  # lands PAST the self-heal band.
   STEER_HIGHWAY_C0_RETRY_HOLD_FRAMES = 300    # 50 Hz: 6.0 s (dev-tici STEER_C0_RETRY_HOLD_FRAMES)
+  # Highway yield-in-place (2026-12-20, docs/highway-yield-in-place-plan-2026-12-20.md).
+  # The route17 rlog/sendcan re-read + the vendor source (BYD_Files: STEER_ERROR_MAX
+  # defined but UNUSED, SteerWarning force-ignored "some firmware have it asserted")
+  # + commaai/opendbc#3890 (stock LKA pauses torque 40x/route and RESUMES ON ITS OWN,
+  # median ~1 s, min 0.08 s, never faulting) all say the same thing: the EPS dropping
+  # MainTorque mid-session is a NORMAL pause, not a fault - and the stock system's
+  # response is to keep the request stream alive and wait. Our Guard C answered with
+  # a ~0.45 s Active=0 gap instead, which at highway speed the EPS reads as a session
+  # cancel (route17: all three dead sessions opened with exactly that gap; seg36 our
+  # withdrawal LEAD the EPS act drop by 44 ms). So past STEER_HIGHWAY_REFUSAL_V the
+  # echo guard no longer stands the session down: it YIELDS IN PLACE - output torque
+  # ramps to zero, Active=1 keeps streaming (same geometry as the brake_yield dormancy
+  # that held zero torque for 16 s on route 4 without a latch), and after
+  # STEER_HIGHWAY_YIELD_FRAMES the output soft-starts back (vendor's own
+  # STEER_SOFTSTART_STEP=6/frame ramp - no demand step, the 28/2b err=4 lesson). If
+  # the EPS still does not deliver, the guard re-fires and re-yields; after
+  # STEER_HIGHWAY_YIELD_MAX_CYCLES inside a STEER_HIGHWAY_YIELD_SAGA_WINDOW_FRAMES
+  # window the refusal is REAL (route17-class 8-11 s dead session) - latch
+  # yield_stale, mirror it into steerFaultTemporary (interface.py), and let the
+  # existing highway alert tier (0.5 s solid -> soft-disable, 3d20aef675) pull the
+  # driver in. Honest timeline at 110 km/h: transient pause <=1 s invisible;
+  # real refusal ~2.8 s to an explicit takeover, instead of an 8-11 s silent dead
+  # rack. Low speed is untouched: the 0.6 s echo stand-down stays (routes 38/39).
+  #
+  # YIELD_FRAMES is capped by our OWN armed-zero latch measurement (see
+  # STEER_ZERO_EXIT_FRAMES: sitting armed at |request|<2 latches past 0.48-0.72 s,
+  # the TorqueFailed class from the 2026-10 drives). 20 frames (0.4 s) includes
+  # the ~0.2 s ramp-down at 16/frame, so the armed-zero HOLD is ~0.15-0.25 s -
+  # inside both the 0.42 s silence-backstop budget and the 0.48 s latch band.
+  # The stock resume median is ~1 s (#3890), so a healthy pause costs 1-3 gentle
+  # probe cycles, not one long sit.
+  STEER_HIGHWAY_YIELD_FRAMES = 20             # 50 Hz: 0.4 s yield window (ramp-down included) before the auto probe
+  STEER_HIGHWAY_YIELD_MAX_CYCLES = 3          # yields inside the saga window before declaring a real refusal (yield_stale)
+  STEER_HIGHWAY_YIELD_SAGA_WINDOW_FRAMES = 500  # 50 Hz: 10 s rolling window for the cycle count
+  STEER_SOFTSTART_STEP = 6                    # vendor STEER_SOFTSTART_STEP: output ramp per command frame after a yield release
   # Stuck-prepared driver alert (2026-12-13 14:14, route 0000001b seg11):
   # the guard-B reset cycle ran EXACTLY as designed against the stuck EPS
   # (1.2 s detect -> 80 ms ramp -> ~0.9 s Active=0 silence -> fresh burst,

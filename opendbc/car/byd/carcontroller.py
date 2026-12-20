@@ -82,8 +82,22 @@ class CarController(CarControllerBase):
     # 1->0 drop edge - see the arming block in update()
     self.prev_raw_c_act = False
     self.echo_frames = 0      # C: request-vs-Echo divergence streak (root cause 18)
+    self.echo_ok_frames = 0   # C: symmetric recovery streak - closes a yield saga (see the else branch)
     self.echo_hold_frames = 0  # C: re-arm hold after an echo stand-down
     self.demand_hist = []     # C: recent demand window - echo divergence is judged against it
+    # Highway yield-in-place (2026-12-20, docs/highway-yield-in-place-plan-2026-12-20.md):
+    # past STEER_HIGHWAY_REFUSAL_V an echo divergence no longer stands the session
+    # down (route17: the Active=0 gap itself is what the EPS reads as a cancel at
+    # speed) - it yields in place instead: torque ramps to zero, Active=1 keeps
+    # streaming, and after STEER_HIGHWAY_YIELD_FRAMES the output soft-starts back
+    # (vendor STEER_SOFTSTART_STEP ramp). MAX_CYCLES inside the saga window latch
+    # yield_stale (a REAL refusal), which interface.py mirrors into
+    # steerFaultTemporary so the existing highway alert tier takes the wheel.
+    self.yield_frames = 0        # command frames left in the current yield (>0 = yielding)
+    self.yield_cycles = 0        # yields inside the current saga window
+    self.yield_window_frames = 0  # frames since the saga window opened
+    self.yield_ramp_frames = 0   # soft-start frames left after a yield release
+    self.yield_stale = False     # refusal survived MAX_CYCLES yields - honest exit
     # C2 driver-present demand slew clamp (docs/refusal-storm-fix-2026-12-14.md):
     # BYDDriverPresentSlewLimit param = counts/s ceiling while |drv| passes the
     # present threshold (0 = off, gray-roll value 400 = 8 counts/frame). Read
@@ -344,19 +358,81 @@ class CarController(CarControllerBase):
     if self.lkas_active and CS.cruise_activated and abs(self.apply_torque_last) > 15 and \
        echo_err > CarControllerParams.STEER_ERROR_MAX and not echo_tracked:
       self.echo_frames += 1
+      self.echo_ok_frames = 0
       if self.echo_frames >= CarControllerParams.STEER_ECHO_GUARD_FRAMES:
         self.echo_frames = 0
-        # Highway veto (route17): all three dead sessions OPENED with exactly
-        # this stand-down - at speed the EPS reclaims the session on a ~0.45 s
-        # Active gap, so the 0.6 s hold re-arms inside its refusal band. dev-tici
-        # held 3 s at highway and never kicked; the low-speed fast re-engage
-        # (user spec 2026-12-13) stays below STEER_HIGHWAY_REFUSAL_V.
-        self.echo_hold_frames = CarControllerParams.STEER_HIGHWAY_ECHO_RETRY_HOLD_FRAMES if highway \
-          else CarControllerParams.STEER_ECHO_RETRY_HOLD_FRAMES
+        if highway and not self.yield_stale:
+          # Yield-in-place (docs/highway-yield-in-place-plan-2026-12-20.md): do
+          # NOT stand the session down. route17 seg36/40/41 all opened with this
+          # stand-down's ~0.45 s Active=0 gap, and at speed the EPS treats that
+          # gap as a session cancel -> 8-11 s dead rack. The vendor ignores this
+          # divergence entirely (STEER_ERROR_MAX defined, never used; SteerWarning
+          # force-False "some firmware have it asserted") and commaai/opendbc#3890
+          # measured the stock camera pausing torque 40x on one route and resuming
+          # on its own (median ~1 s, min 0.08 s, zero faults). So: keep Active=1,
+          # ramp the output to zero for STEER_HIGHWAY_YIELD_FRAMES (short enough
+          # to stay inside our own measured 0.48 s armed-zero latch band), then
+          # soft-start the demand back (vendor STEER_SOFTSTART_STEP ramp). A REAL
+          # refusal re-fires this guard and re-yields; after MAX_CYCLES inside the
+          # saga window the pause is not transient - latch yield_stale and hand
+          # off to the proven hard stand-down (echo_hold = the highway c0 6 s):
+          # allow drops, we ramp out and disarm, the Active gap cancels the EPS
+          # session, and the stuck watchdog (act 1->0, 0.6 s) + car_events highway
+          # tier (0.5 s solid -> soft-disable) pull the driver in - the SAME
+          # alert path daf46061b0 proved, just reached only after the probes fail.
+          self.yield_frames = CarControllerParams.STEER_HIGHWAY_YIELD_FRAMES
+          if self.yield_window_frames == 0:
+            self.yield_window_frames = CarControllerParams.STEER_HIGHWAY_YIELD_SAGA_WINDOW_FRAMES
+            self.yield_cycles = 0
+          self.yield_cycles += 1
+          if self.yield_cycles >= CarControllerParams.STEER_HIGHWAY_YIELD_MAX_CYCLES:
+            self.yield_stale = True
+            self.yield_frames = 0
+            self.echo_hold_frames = CarControllerParams.STEER_HIGHWAY_C0_RETRY_HOLD_FRAMES
+        elif not highway:
+          self.echo_hold_frames = CarControllerParams.STEER_ECHO_RETRY_HOLD_FRAMES
     else:
       self.echo_frames = 0
+      # Symmetric recovery debounce: 10 command frames of REAL delivery (live
+      # session, meaningful output, echo tracking inside STEER_ERROR_MAX) close
+      # the yield saga, so isolated pauses never accumulate toward yield_stale.
+      # Not cruise_activated alone: during a genuine refusal act STAYS 1 (mt=0
+      # under demand - the route17 pre-gap signature), and not echo_err alone:
+      # while yielding we send 0 and a refusing EPS answers 0 - a false match.
+      if self.lkas_active and CS.cruise_activated and self.yield_frames == 0 and \
+         abs(self.apply_torque_last) > 15:
+        self.echo_ok_frames += 1
+        if self.echo_ok_frames >= CarControllerParams.STEER_ECHO_GUARD_FRAMES:
+          self.echo_ok_frames = 0
+          self.yield_cycles = 0
+          self.yield_window_frames = 0
+          self.yield_stale = False
+      else:
+        self.echo_ok_frames = 0
     if self.echo_hold_frames > 0 and not CS.steer_warning:
       self.echo_hold_frames -= 1
+
+    # yield-in-place bookkeeping. The saga window rolls down on every command
+    # frame and clears the cycle count when it expires (a second pause >10 s
+    # after the first starts a fresh saga). Full reset on disarm: lkas_active
+    # False is the session-end edge (stale handoff ramp-out, torque_failed,
+    # driver exit) - the next engage must start clean.
+    if self.yield_window_frames > 0:
+      self.yield_window_frames -= 1
+      if self.yield_window_frames == 0:
+        self.yield_cycles = 0
+    if self.yield_frames > 0:
+      self.yield_frames -= 1
+      if self.yield_frames == 0 and not self.yield_stale:
+        # yield released: soft-start the output back (vendor's own engage ramp)
+        self.yield_ramp_frames = CarControllerParams.STEER_MAX_REQUEST // CarControllerParams.STEER_SOFTSTART_STEP
+    if not self.lkas_active:
+      self.yield_stale = False
+      self.yield_cycles = 0
+      self.yield_window_frames = 0
+      self.yield_frames = 0
+      self.yield_ramp_frames = 0
+      self.echo_ok_frames = 0
 
     lkas_req_prepare = 0
 
@@ -412,15 +488,33 @@ class CarController(CarControllerBase):
       elif allow:
         # armed-silence backstop (see values.py): exit to the retry burst
         # before the measured 0.48 s latch band when the demand loop itself
-        # has gone quiet
-        if abs(self.apply_torque_last) < 2 and abs(demand) < 6:
+        # has gone quiet. Yield-in-place is EXEMPT: it deliberately sits armed
+        # at zero for STEER_HIGHWAY_YIELD_FRAMES (0.4 s, inside the latch band)
+        # probing a paused EPS - the backstop's job is to catch a QUIET DEMAND
+        # LOOP, not a commanded yield.
+        if self.yield_frames == 0 and abs(self.apply_torque_last) < 2 and abs(demand) < 6:
           self.silence_counter += 1
           if self.silence_counter >= CarControllerParams.STEER_ZERO_EXIT_FRAMES:
             allow = False
         else:
           self.silence_counter = 0
       if allow:
-        new_torque = demand
+        if self.yield_frames > 0:
+          # yielding: hold the output at zero, session frame stays armed
+          new_torque = 0
+        else:
+          new_torque = demand
+          # yield-release soft start (vendor STEER_SOFTSTART_STEP): ramp the
+          # output from zero instead of stepping to the full demand - the 28/2b
+          # err=4 latch class was a demand step into a just-recovered EPS. The
+          # ramp also feeds the echo guard a moving apply_torque_last, so a
+          # still-refusing EPS re-fires the guard mid-ramp (probe fails fast)
+          # instead of only after the ramp completes.
+          if self.yield_ramp_frames > 0:
+            self.yield_ramp_frames -= 1
+            step = CarControllerParams.STEER_SOFTSTART_STEP * \
+              (CarControllerParams.STEER_MAX_REQUEST // CarControllerParams.STEER_SOFTSTART_STEP - self.yield_ramp_frames)
+            new_torque = max(-step, min(step, new_torque))
         # C2 (docs/refusal-storm-fix-2026-12-14.md): while the driver has
         # hands on (|drv| past the present threshold), cap the commanded step
         # against what we last sent. All five 12-13 mid-drive storms dropped
@@ -431,7 +525,7 @@ class CarController(CarControllerBase):
         # guard A's sign logic must keep seeing the raw loop demand.
         if self.driver_slew_counts and abs(drv) > CarControllerParams.STEER_DRIVER_PRESENT_TORQUE:
           step = self.driver_slew_counts
-          new_torque = max(self.apply_torque_last - step, min(self.apply_torque_last + step, demand))
+          new_torque = max(self.apply_torque_last - step, min(self.apply_torque_last + step, new_torque))
       else:
         # stand-down: ramp the request to zero (vendor exit ramps 52->0 over
         # ~80 ms), keep Active=1 until it lands, then disarm. If OP is still
