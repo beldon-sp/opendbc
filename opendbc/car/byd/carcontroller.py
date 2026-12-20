@@ -78,6 +78,9 @@ class CarController(CarControllerBase):
     self.c0_frames = 0        # B: frames of Active=1 with EPS CruiseActivated=0
     self.c0_hold_frames = 0   # B: re-arm hold after a c0 stand-down
     self.c0_prep_frames = 0   # B: frames of the above while the EPS echoes LKAS_Prepared (refused session)
+    # C4 event arming (2026-12-20 route 39): previous RAW act frame, for the
+    # 1->0 drop edge - see the arming block in update()
+    self.prev_raw_c_act = False
     self.echo_frames = 0      # C: request-vs-Echo divergence streak (root cause 18)
     self.echo_hold_frames = 0  # C: re-arm hold after an echo stand-down
     self.demand_hist = []     # C: recent demand window - echo divergence is judged against it
@@ -223,7 +226,22 @@ class CarController(CarControllerBase):
     # hold the retry burst STEER_C0_RETRY_HOLD_FRAMES, released early if the
     # EPS does activate. No assist is lost: at c=0 the EPS was not moving the
     # rack anyway (mt=0 across the whole 1f storm).
-    if self.lkas_active and not CS.cruise_activated and not brake_yield:
+    # C4 event arming (2026-12-20 route 39): classify the refusal AT the drop
+    # edge instead of waiting for the 1.2 s sit. The refusing EPS pulses act=1
+    # for 2 frames every ~0.5-1.9 s (handshake echo, mt=0/err=0), which both
+    # resets every duration-based counter below AND aborts a running hold - so
+    # on route 39 the fast cycle and the 4 s escalated gap never fired and OP
+    # streamed Active=1 into the refusal for the whole saga (14 drops/15 s).
+    # Raw act 1->0 while we are still demanding (no brake) IS the refusal:
+    # arm the C0 refused trigger immediately. The first cycle still takes the
+    # 1.2 s fast hold; from the second refusal on the trigger block escalates
+    # to BYDRefusedGapMs. A real session (>= STEER_ACT_BLIP_FRAMES+1 frames,
+    # see cruise_activated_real) resets the saga in the block below instead.
+    if self.prev_raw_c_act and not CS.cruise_activated and self.lkas_active and not brake_yield:
+      self.c0_prep_frames = max(self.c0_prep_frames, CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES)
+    self.prev_raw_c_act = bool(CS.cruise_activated)
+
+    if self.lkas_active and not CS.cruise_activated_real and not brake_yield:
       self.c0_frames += 1
       # refused-session fast cycle (routes 36/41): the EPS can sit Prepared=1
       # + c=0 for 9-14 s ignoring a saturated request with zero fault bits.
@@ -258,8 +276,9 @@ class CarController(CarControllerBase):
         self.refused_cycles += 1
       self.c0_frames = 0
       self.c0_prep_frames = 0
-    if CS.cruise_activated:
-      # session accepted - the refusal saga is over, back to the fast cycle
+    if CS.cruise_activated_real:
+      # session accepted (a SUSTAINED act run, not a 2-frame echo blip) - the
+      # refusal saga is over, back to the fast cycle
       self.c0_hold_frames = 0
       self.refused_cycles = 0
       self.refused_gap_frames = 0

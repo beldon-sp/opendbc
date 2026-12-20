@@ -195,6 +195,12 @@ class CarState(CarStateBase):
     # guard (root cause 17 B): Active=1 that never gets accepted is a dead
     # stream, not a session to keep storming at
     self.cruise_activated = False
+    # Blip-debounced view of cruise_activated (see values.STEER_ACT_BLIP_FRAMES
+    # and carcontroller guard B): the refusing EPS pulses act=1 for 2 frames
+    # every ~1 s; the refusal state machine must see those as noise. Raw
+    # cruise_activated stays for onset attribution, yield logic and guard C.
+    self.cruise_activated_real = False
+    self._act_run_frames = 0
     self.torque_failed = False
     self.stuck_watchdog = StuckPreparedWatchdog(CarControllerParams.STEER_STUCK_PREP_FRAMES)
     self.setpoint_classifier = CruiseSetpointClassifier()
@@ -281,6 +287,13 @@ class CarState(CarStateBase):
     # EPS feedback (also read back by the ADAS domain)
     self.lkas_prepared = bool(cp.vl["ACC_EPS_STATE"]["LKAS_Prepared"])
     self.cruise_activated = bool(cp.vl["ACC_EPS_STATE"]["CruiseActivated"])
+    # Blip debounce: only a sustained act run counts as a real session for the
+    # refusal state machine. A 2-frame echo pulse never reaches the threshold.
+    if self.cruise_activated:
+      self._act_run_frames += 1
+    else:
+      self._act_run_frames = 0
+    self.cruise_activated_real = self._act_run_frames > CarControllerParams.STEER_ACT_BLIP_FRAMES
     self.torque_failed = bool(cp.vl["ACC_EPS_STATE"]["TorqueFailed"])
     self.steer_warning = bool(cp.vl["ACC_EPS_STATE"]["SteerWarning"])
     # EPS's own warning level: observed 0 while idle and in clean sessions,

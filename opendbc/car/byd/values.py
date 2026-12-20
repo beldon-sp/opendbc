@@ -137,6 +137,16 @@ class CarControllerParams:
   # stuck-prepared watchdog (STEER_STUCK_PREP_FRAMES below + the C4
   # err2-lead / curve fast paths in carstate.py) — one honest timer, not two.
   STEER_C0_REFUSE_ESCALATED_HOLD_FRAMES = 200  # 50 Hz: 4.0 s, the measured EPS self-heal period (param ceiling reference)
+  # Blip debounce (2026-12-20 route 39): the refusing EPS interleaves 2-frame
+  # act=1 handshake-echo pulses (mt=0, err=0) every ~0.5-1.9 s. Raw, each pulse
+  # reset the controller's refusal counters and aborted holds, so the C3 fast
+  # cycle and the BYDRefusedGapMs escalated gap NEVER fired (route 39 saga at
+  # 29-31 km/h churned 14 drops/15 s with Active=0 spans <= 0.52 s). A run of
+  # CruiseActivated longer than this is a real session; shorter runs are echo
+  # noise and must not touch the refusal state machine. Real sessions are
+  # 100s-1000s of frames (route 39: 4026 and 916), two orders of magnitude
+  # above the blip - 5 frames (0.1 s) has huge margin both ways.
+  STEER_ACT_BLIP_FRAMES = 5          # 50 Hz: 0.1 s
   # C4 curve bypass (carstate StuckPreparedWatchdog): "real curve" = yaw-rate
   # derived curvature past this (1/m; 0.0015 ~= R < 667 m, highway gentle
   # curves run > 1000 m radius) at above STEER_CURVE_EXIT_VMIN (below it the
