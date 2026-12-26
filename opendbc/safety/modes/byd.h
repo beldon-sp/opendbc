@@ -47,11 +47,16 @@
 // ACC main fall hold (0x32D frames). The camera drops the main posture for
 // ~2 s with no button event (route 11 t=156.4, route 12 t=200.3); hold
 // through drops shorter than this so the edge machinery only sees genuine
-// main-off. 60 frames at the measured 100 Hz 0x32D rate = 0.6 s -
-// deliberately LONGER than OP's own 0.5 s available debounce (carstate
-// AVAIL_FALL_DEBOUNCE_TIME) so OP always stops transmitting first; the
-// opposite window (OP still sending, panda already refusing) would punch
-// holes into the 0x316/0x32E streams.
+// main-off. This hold counts 0x32D frames, so its wall-clock length tracks
+// the bus rate: the Song Plus DM-i sends 0x32D at a measured 50.0 Hz
+// (2026-12-26 rlog sweep, 12-12/13/20, three days) = 1.2 s; the previous
+// "measured 100 Hz = 0.6 s" note here was carrot/Han-lineage residue. OP
+// stops earlier than both readings on purpose - its TX-gate mirror
+// (carcontroller ACC_MAIN_FALL_MIRROR_S) and availability latch (carstate
+// AVAIL_FALL_DEBOUNCE_TIME) are both 0.5 s, strictly below 60 frames for any
+// rate under 120 Hz, so "OP always stops transmitting first" no longer
+// depends on which rate claim is true; the opposite window (OP still sending,
+// panda already refusing) would punch holes into the 0x316/0x32E streams.
 #define BYD_ACC_MAIN_FALL_HOLD 60U
 
 // ACC trio group window (vendor fw parity, panda_fw/byd_safety_recovered.c
@@ -409,7 +414,7 @@ static safety_config byd_init(uint16_t param) {
     {.msg = {{0x1F0, 0, 8, 20U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ESP_SPEED (real vehicle speed)
     {.msg = {{0x242, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // DRIVE_STATE
     {.msg = {{0x342, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // PEDAL
-    {.msg = {{0x32D, 2, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_HUD_ADAS (camera side, bus 2)
+    {.msg = {{0x32D, 2, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_HUD_ADAS (camera side, bus 2)
     {.msg = {{0x318, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_EPS_STATE
   };
 
@@ -419,7 +424,7 @@ static safety_config byd_init(uint16_t param) {
     {.msg = {{0x1F0, 0, 8, 20U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ESP_SPEED (real vehicle speed)
     {.msg = {{0x242, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // DRIVE_STATE
     {.msg = {{0x342, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // PEDAL
-    {.msg = {{0x32D, 2, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_HUD_ADAS (camera side, bus 2)
+    {.msg = {{0x32D, 2, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_HUD_ADAS (camera side, bus 2)
   };
 
   // LONG: torque-path checks plus the other two ACC-domain members on bus 2.
@@ -434,7 +439,7 @@ static safety_config byd_init(uint16_t param) {
     {.msg = {{0x1F0, 0, 8, 20U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ESP_SPEED (real vehicle speed)
     {.msg = {{0x242, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // DRIVE_STATE
     {.msg = {{0x342, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // PEDAL
-    {.msg = {{0x32D, 2, 8, 10U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_HUD_ADAS (camera side, bus 2)
+    {.msg = {{0x32D, 2, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_HUD_ADAS (camera side, bus 2)
     {.msg = {{0x32E, 2, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_CMD source (bus 2, group slot 1)
     {.msg = {{0x32F, 2, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_AEB source (bus 2, group slot 2)
     {.msg = {{0x318, 0, 8, 50U, .ignore_checksum = true, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},   // ACC_EPS_STATE

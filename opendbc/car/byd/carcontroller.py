@@ -47,19 +47,25 @@ RESUME_SOFT_ABORT = -2.0    # plan demand beyond this exits the window
 # panda TX-gate mirror (2026-12-20, the txblk 391-frame bursts). The firmware
 # drops safety.controls_allowed via pcm_cruise_check(acc_main_on): acc_main_on
 # is the MAIN posture of the stock camera's 0x32D on bus 2 (AccOn1 or AccState
-# in {1,2,3,5}) with a 60-frame / 1.2 s fall debounce (byd.h
-# BYD_ACC_MAIN_FALL_HOLD, whose own comment names this exact hazard: "OP still
-# sending, panda already refusing would punch holes into the 0x316/0x32E
-# streams"). When it is down, every 0x316 with LKAS_Active=1/nonzero torque
-# and every 0x32E with AccControlActive=1 is hard-blocked - and OP stays
-# engaged through the whole selfdrived disengage latency, so the route
-# 00000033 EPS-refusal saga recorded +177 blocked frames in one burst (3.5 s
-# of missing control commands; the next accepted frame lands as a full step -
-# the 加速/刹车过猛 feel). Mirror the same posture here with a slightly
-# shorter hold: declaring standby EARLY is always safe (a standby frame is
-# accepted by the firmware regardless of controls_allowed), declaring late
-# is what produces the holes.
-ACC_MAIN_FALL_MIRROR_S = 1.0  # panda debounces 60 frames @ 50 Hz = 1.2 s
+# in {1,2,3,5}) with a 60-frame fall debounce (byd.h BYD_ACC_MAIN_FALL_HOLD,
+# whose own comment names this exact hazard: "OP still sending, panda already
+# refusing would punch holes into the 0x316/0x32E streams"). When it is down,
+# every 0x316 with LKAS_Active=1/nonzero torque and every 0x32E with
+# AccControlActive=1 is hard-blocked - and OP stays engaged through the whole
+# selfdrived disengage latency, so the route 00000033 EPS-refusal saga recorded
+# +177 blocked frames in one burst (3.5 s of missing control commands; the next
+# accepted frame lands as a full step - the 加速/刹车过猛 feel). Mirror the same
+# posture here with a SHORTER hold. 2026-12-26 measured the Song Plus bus-2
+# 0x32D rate at 50.0 Hz (three days of rlogs, 12-12/13/20, median 20 ms, bus-2
+# maxgap <=32 ms; the old "measured 100 Hz" note in byd.h is carrot/Han-lineage
+# residue) so the panda hold is 1.2 s in practice - but the window is kept
+# rate-agnostic: 0.5 s is strictly below 60 frames for any bus rate under
+# 120 Hz, so OP stops first whichever claim holds on a future car/ECU rev.
+# Declaring standby EARLY is always safe (a standby frame is accepted by the
+# firmware regardless of controls_allowed), declaring late is what produces
+# the holes. Same 0.5 s as carstate's AVAIL_FALL_DEBOUNCE_TIME: the TX gate
+# and the availability latch fall together.
+ACC_MAIN_FALL_MIRROR_S = 0.5
 
 class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP, CP_SP):
@@ -78,6 +84,7 @@ class CarController(CarControllerBase):
     self.c0_frames = 0        # B: frames of Active=1 with EPS CruiseActivated=0
     self.c0_hold_frames = 0   # B: re-arm hold after a c0 stand-down
     self.c0_prep_frames = 0   # B: frames of the above while the EPS echoes LKAS_Prepared (refused session)
+    self.c0_edge_frames = 0   # B: armed at a RAW act 1->0 edge; survives a non-prepared drop (see the arming block in update())
     # C4 event arming (2026-12-20 route 39): previous RAW act frame, for the
     # 1->0 drop edge - see the arming block in update()
     self.prev_raw_c_act = False
@@ -91,8 +98,16 @@ class CarController(CarControllerBase):
     # speed) - it yields in place instead: torque ramps to zero, Active=1 keeps
     # streaming, and after STEER_HIGHWAY_YIELD_FRAMES the output soft-starts back
     # (vendor STEER_SOFTSTART_STEP ramp). MAX_CYCLES inside the saga window latch
-    # yield_stale (a REAL refusal), which interface.py mirrors into
-    # steerFaultTemporary so the existing highway alert tier takes the wheel.
+    # yield_stale (a REAL refusal): the flag only stops further probing and loads
+    # the highway echo hold (6 s) - the stand-down's Active=0 gap hands off to
+    # carstate's StuckPreparedWatchdog (act 1->0, C4 err2-lead 0.1 s), whose
+    # steerFaultTemporary drives the car_events highway tier (solid 0.5 s ->
+    # soft-disable). There is NO interface.py mirror of this flag (the plan doc's
+    # implementation note moved the handoff onto the watchdog path on purpose);
+    # the chain is pinned end-to-end by the real route 0000001b seg18 EPS
+    # window in test_byd_alert_chain.py (2.55 s highway self-heal band, ~102
+    # km/h; the docs' "route17 seg40" citation did NOT verify - seg40 highway
+    # frames never show the act-drop signature, see the fixture script header).
     self.yield_frames = 0        # command frames left in the current yield (>0 = yielding)
     self.yield_cycles = 0        # yields inside the current saga window
     self.yield_window_frames = 0  # frames since the saga window opened
@@ -134,11 +149,15 @@ class CarController(CarControllerBase):
     # of session frames clipped, open-loop pessimistic) while W=46 also
     # silences the true-refusal detector and W=80 keeps it. BYDMtEnvelope
     # overrides live (restart to apply); 0 = off = pre-envelope behavior.
-    # Negative/clamped below to never be tighter than the echo-guard threshold
-    # (a W <= STEER_ERROR_MAX would make guard C unreachable by construction).
+    # Clamped below to never be tighter than the echo-guard threshold (a W <=
+    # STEER_ERROR_MAX pins |apply - mt| <= W < STEER_ERROR_MAX+1 and the guard
+    # triggers on echo_err > STEER_ERROR_MAX - guard C would be unreachable by
+    # construction). 0 still means off (pre-envelope behavior).
     self.mt_envelope = _read_int_param('BYDMtEnvelope', CarControllerParams.STEER_MT_ENVELOPE)
     if self.mt_envelope < 0:
       self.mt_envelope = 0
+    if self.mt_envelope > 0:
+      self.mt_envelope = max(self.mt_envelope, CarControllerParams.STEER_ERROR_MAX + 1)
 
     # panda TX-gate mirror state (see ACC_MAIN_FALL_MIRROR_S above)
     self.acc_main_hold = 0               # card-loop frames of main-posture absence
@@ -270,7 +289,11 @@ class CarController(CarControllerBase):
     # to BYDRefusedGapMs. A real session (>= STEER_ACT_BLIP_FRAMES+1 frames,
     # see cruise_activated_real) resets the saga in the block below instead.
     if self.prev_raw_c_act and not CS.cruise_activated and self.lkas_active and not brake_yield:
-      self.c0_prep_frames = max(self.c0_prep_frames, CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES)
+      # Independent latch: the prepared counter below zeroes itself whenever the
+      # EPS does NOT echo LKAS_Prepared, so arming c0_prep_frames here was
+      # silently wiped for non-prepared refusals (2026-12-26 review). The edge
+      # alone is the verdict - the trigger block consumes this latch.
+      self.c0_edge_frames = CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES
     self.prev_raw_c_act = bool(CS.cruise_activated)
 
     if self.lkas_active and not CS.cruise_activated_real and not brake_yield:
@@ -288,8 +311,9 @@ class CarController(CarControllerBase):
     else:
       self.c0_frames = 0
       self.c0_prep_frames = 0
-    if self.c0_frames >= CarControllerParams.STEER_C0_WAIT_FRAMES or \
-       self.c0_prep_frames >= CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES:
+    refused_now = self.c0_prep_frames >= CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES or \
+      self.c0_edge_frames >= CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES
+    if self.c0_frames >= CarControllerParams.STEER_C0_WAIT_FRAMES or refused_now:
       # C3: first REFUSED cycle uses the fast 1.2 s hold (transient class -
       # routes 36/41 proved the vendor re-arms in 60-80 ms and a one-frame
       # glitch must not cost 4 s); once the saga has survived a full cycle,
@@ -305,31 +329,42 @@ class CarController(CarControllerBase):
         # cycle. This is what dev-tici did implicitly and never kicked at speed.
         self.c0_hold_frames = CarControllerParams.STEER_HIGHWAY_C0_RETRY_HOLD_FRAMES
         self.refused_gap_frames = CarControllerParams.STEER_HIGHWAY_C0_RETRY_HOLD_FRAMES
-      elif self.refused_gap_counts and self.c0_prep_frames >= CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES and \
-         self.refused_cycles >= 1:
+      elif self.refused_gap_counts and refused_now and self.refused_cycles >= 1:
         self.c0_hold_frames = self.refused_gap_counts
         self.refused_gap_frames = self.refused_gap_counts
       else:
         self.c0_hold_frames = CarControllerParams.STEER_C0_RETRY_HOLD_FRAMES
-      if self.c0_prep_frames >= CarControllerParams.STEER_C0_REFUSE_WAIT_FRAMES:
+      if refused_now:
         self.refused_cycles += 1
       self.c0_frames = 0
       self.c0_prep_frames = 0
+      self.c0_edge_frames = 0
     if CS.cruise_activated_real:
       # session accepted (a SUSTAINED act run, not a 2-frame echo blip) - the
       # refusal saga is over, back to the fast cycle
       self.c0_hold_frames = 0
       self.refused_cycles = 0
       self.refused_gap_frames = 0
+      self.c0_edge_frames = 0
     elif not CC.latActive and not CS.out.steerFaultTemporary:
       # driver-side exit (cancel / brake-latch / MADS pause): the next
       # engage is a NEW session request and must start at the fast cycle
-      # again, not at an escalated 4 s gap. A fault-driven latActive drop
-      # (the C4 watchdog's steerFaultTemporary -> controlsd.py:133) is NOT
-      # such an exit - the refusal saga is still in progress there, so the
-      # escalation carries across it and the re-arm after the fault clears
-      # lands past the EPS self-heal band instead of inside it.
+      # again, not at an escalated 4 s gap - and it must START at all: the
+      # decay ticks below only run on this elif chain's else paths, so a
+      # pending c0_hold/refused_gap would freeze across the cancel and
+      # re-engage with the burst gated by the stale hold (2026-12-26 review:
+      # up to ~6 s of "no assist after SET"). Clear the holds here too.
+      # echo_hold_frames is exempt: it decays unconditionally every frame
+      # (steer_warning-gated), never across a latActive edge.
+      # A fault-driven latActive drop (the C4 watchdog's steerFaultTemporary
+      # -> controlsd.py:133) is NOT such an exit - the refusal saga is still
+      # in progress there, so the escalation carries across it and the re-arm
+      # after the fault clears lands past the EPS self-heal band instead of
+      # inside it.
       self.refused_cycles = 0
+      self.c0_hold_frames = 0
+      self.refused_gap_frames = 0
+      self.c0_edge_frames = 0
     elif self.refused_gap_frames > 0:
       # escalated hold ticks here (carstate's EPS frames ≈ our 50 Hz cadence)
       self.refused_gap_frames -= 1

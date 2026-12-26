@@ -209,9 +209,13 @@ class CarControllerParams:
   # the EPS still does not deliver, the guard re-fires and re-yields; after
   # STEER_HIGHWAY_YIELD_MAX_CYCLES inside a STEER_HIGHWAY_YIELD_SAGA_WINDOW_FRAMES
   # window the refusal is REAL (route17-class 8-11 s dead session) - latch
-  # yield_stale, mirror it into steerFaultTemporary (interface.py), and let the
-  # existing highway alert tier (0.5 s solid -> soft-disable, 3d20aef675) pull the
-  # driver in. Honest timeline at 110 km/h: transient pause <=1 s invisible;
+  # yield_stale (probing stops, the 6 s highway echo hold loads), the stand-down's
+  # Active=0 gap hands off to carstate's StuckPreparedWatchdog (act 1->0, C4
+  # err2-lead 0.1 s), whose steerFaultTemporary drives the existing highway alert
+  # tier (0.5 s solid -> soft-disable, 3d20aef675) to pull the driver in - there
+  # is no interface.py mirror of yield_stale (plan doc implementation note chose
+  # the watchdog path; chain pinned by test_byd_alert_chain on the real route
+  # 0000001b seg18 fixture). Honest timeline at 110 km/h: transient pause <=1 s invisible;
   # real refusal ~2.8 s to an explicit takeover, instead of an 8-11 s silent dead
   # rack. Low speed is untouched: the 0.6 s echo stand-down stays (routes 38/39).
   #

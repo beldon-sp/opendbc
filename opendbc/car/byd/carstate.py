@@ -22,9 +22,13 @@ BOOT_LATCH_HOLD_TIME = 15.0  # seconds
 # ~2 s with no button event (route 11 t=156.4, route 12 t=200.3: AccState and
 # AccOn1 fall together, then recover). Since main-on is the arm for BOTH axes,
 # a raw fall flaps every state machine OP has. Hold main through drops shorter
-# than this. The panda holds its own copy slightly LONGER (BYD_ACC_MAIN_FALL_HOLD
-# in safety_byd.h) so OP always stops transmitting first - an OP/panda window
-# mismatch in the other direction would punch holes into the 0x316/0x32E streams.
+# than this. This 0.5 s availability latch and the carcontroller TX-gate mirror
+# (ACC_MAIN_FALL_MIRROR_S, same value) fall together. The panda holds its own
+# copy much LONGER in wall-clock: BYD_ACC_MAIN_FALL_HOLD counts 60 frames of
+# 0x32D, measured 50.0 Hz on the Song Plus (12-26 rlog sweep) = 1.2 s, and 0.5 s
+# is below 60 frames for any rate under 120 Hz - so OP always stops transmitting
+# first regardless. An OP/panda window mismatch in the other direction would
+# punch holes into the 0x316/0x32E streams.
 AVAIL_FALL_DEBOUNCE_TIME = 0.5  # seconds of card loop (100 Hz)
 
 
